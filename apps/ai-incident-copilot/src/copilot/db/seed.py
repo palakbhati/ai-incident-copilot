@@ -1,9 +1,10 @@
 # Copyright (c) 2026 Oracle and/or its affiliates.
 # Licensed under the Universal Permissive License v 1.0
 # as shown at https://oss.oracle.com/licenses/upl/.
+# Modified by palak: PostgreSQL + pgvector instead of Oracle 26ai.
 """Seed the copilot demo schema with synthetic incidents, runbooks, and services.
 
-Idempotent: deletes existing rows in FK order, re-inserts, re-embeds.
+Idempotent: truncates existing rows (resetting identities), re-inserts, re-embeds.
 Runs on a freshly applied schema in well under 2 minutes (Phase 4 exit criteria).
 
 Usage:
@@ -12,9 +13,10 @@ Usage:
 
 from __future__ import annotations
 
-import array
 import random
 from datetime import datetime, timedelta, timezone
+
+import numpy as np
 
 from copilot.db.connection import connection
 from copilot.rag.embedder import embed_batch
@@ -298,7 +300,7 @@ def _gen_incidents(rng: random.Random, n: int = 50) -> list[dict]:
             "category": category,
             "severity": rng.choice([0, 1, 1, 2, 2, 3]),
             "region": region,
-            "occurred_at": occurred.replace(tzinfo=None),  # oracledb expects naive datetime for TIMESTAMP
+            "occurred_at": occurred,  # timezone-aware UTC → timestamptz
             "summary": summary[:400],
             "body": body,
         })
@@ -309,21 +311,22 @@ def _gen_incidents(rng: random.Random, n: int = 50) -> list[dict]:
 # Persistence
 # ---------------------------------------------------------------------------
 
-def _to_vec(emb: list[float]) -> array.array:
-    # oracledb maps array.array("f", ...) directly to VECTOR(FLOAT32).
-    return array.array("f", emb)
+def _to_vec(emb: list[float]) -> np.ndarray:
+    # pgvector.psycopg (registered in connection.py) adapts float32 ndarrays to vector.
+    return np.asarray(emb, dtype=np.float32)
 
 
 def _wipe(cur) -> None:
-    # FK-safe order: child first.
-    for table in ("incident_runbooks", "incidents", "runbooks", "services"):
-        cur.execute(f"DELETE FROM {table}")
+    cur.execute(
+        "TRUNCATE incident_runbooks, incidents, runbooks, services "
+        "RESTART IDENTITY CASCADE"
+    )
 
 
 def _insert_services(cur) -> None:
     cur.executemany(
         "INSERT INTO services (service_name, owner_team, on_call_handle, tier) "
-        "VALUES (:1, :2, :3, :4)",
+        "VALUES (%s, %s, %s, %s)",
         SERVICES,
     )
 
@@ -332,32 +335,31 @@ def _insert_incidents(cur, incidents: list[dict], embeddings: list[list[float]])
     sql = (
         "INSERT INTO incidents "
         "(service_name, category, severity, region, occurred_at, summary, body, embedding) "
-        "VALUES (:service_name, :category, :severity, :region, :occurred_at, :summary, :body, :embedding) "
-        "RETURNING incident_id INTO :new_id"
+        "VALUES (%(service_name)s, %(category)s, %(severity)s, %(region)s, %(occurred_at)s, "
+        "%(summary)s, %(body)s, %(embedding)s) "
+        "RETURNING incident_id"
     )
     incident_ids: list[int] = []
     for row, emb in zip(incidents, embeddings, strict=True):
-        new_id = cur.var(int)
-        params = {**row, "embedding": _to_vec(emb), "new_id": new_id}
+        params = {**row, "embedding": _to_vec(emb)}
         cur.execute(sql, params)
-        incident_ids.append(new_id.getvalue()[0])
+        incident_ids.append(cur.fetchone()[0])
     return incident_ids
 
 
 def _insert_runbooks(cur, embeddings: list[list[float]]) -> list[tuple[int, str]]:
     sql = (
         "INSERT INTO runbooks (title, category, body, embedding) "
-        "VALUES (:title, :category, :body, :embedding) "
-        "RETURNING runbook_id INTO :new_id"
+        "VALUES (%(title)s, %(category)s, %(body)s, %(embedding)s) "
+        "RETURNING runbook_id"
     )
     out: list[tuple[int, str]] = []
     for (title, category, body), emb in zip(RUNBOOKS, embeddings, strict=True):
-        new_id = cur.var(int)
         cur.execute(sql, {
             "title": title, "category": category, "body": body,
-            "embedding": _to_vec(emb), "new_id": new_id,
+            "embedding": _to_vec(emb),
         })
-        out.append((new_id.getvalue()[0], category))
+        out.append((cur.fetchone()[0], category))
     return out
 
 
@@ -376,7 +378,7 @@ def _link_incidents_to_runbooks(
             pairs.append((iid, rid))
     if pairs:
         cur.executemany(
-            "INSERT INTO incident_runbooks (incident_id, runbook_id) VALUES (:1, :2)",
+            "INSERT INTO incident_runbooks (incident_id, runbook_id) VALUES (%s, %s)",
             pairs,
         )
 
@@ -392,7 +394,7 @@ def main() -> None:
     print(f"[seed] embedding {len(incidents)} incidents + {len(RUNBOOKS)} runbooks…")
     incident_embeddings = embed_batch([row["body"] for row in incidents])
     runbook_embeddings = embed_batch([rb[2] for rb in RUNBOOKS])
-    print("[seed] embeddings ready; writing to Oracle…")
+    print("[seed] embeddings ready; writing to PostgreSQL…")
 
     with connection() as conn:
         with conn.cursor() as cur:

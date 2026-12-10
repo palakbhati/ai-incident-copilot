@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Oracle and/or its affiliates.
 # Licensed under the Universal Permissive License v 1.0
 # as shown at https://oss.oracle.com/licenses/upl/.
+# Modified by palak: PostgreSQL + pgvector instead of Oracle 26ai.
 """The four LangChain tools the Incident Copilot agent calls.
 
 Each tool is also exposed as a plain Python function (with `_impl` suffix)
@@ -15,9 +16,9 @@ Tools:
 
 from __future__ import annotations
 
-import array
 from typing import Optional
 
+import numpy as np
 from langchain_core.tools import tool
 
 from copilot.db.connection import connection
@@ -32,8 +33,9 @@ _ALLOWED_CATEGORIES = {
 }
 
 
-def _embed_query(text: str) -> array.array:
-    return array.array("f", embed(text))
+def _embed_query(text: str) -> np.ndarray:
+    # pgvector.psycopg (registered in connection.py) adapts float32 ndarrays to vector.
+    return np.asarray(embed(text), dtype=np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -46,14 +48,14 @@ def _find_similar_incidents_impl(query: str, top_k: int = 5) -> list[dict]:
         cur.execute(
             """
             SELECT incident_id, service_name, category, severity, region,
-                   TO_CHAR(occurred_at, 'YYYY-MM-DD HH24:MI') AS occurred_at,
+                   TO_CHAR(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') AS occurred_at,
                    summary,
-                   VECTOR_DISTANCE(embedding, :v, COSINE) AS distance
+                   embedding <=> %(v)s AS distance
             FROM incidents
-            ORDER BY VECTOR_DISTANCE(embedding, :v, COSINE)
-            FETCH FIRST :k ROWS ONLY
+            ORDER BY embedding <=> %(v)s
+            LIMIT %(k)s
             """,
-            v=qv, k=top_k,
+            {"v": qv, "k": top_k},
         )
         cols = [c[0].lower() for c in cur.description]
         return [dict(zip(cols, row, strict=True)) for row in cur.fetchall()]
@@ -93,28 +95,28 @@ def _find_similar_incidents_filtered_impl(
     where_parts: list[str] = []
     params: dict = {"v": qv, "k": top_k}
     if service_name:
-        where_parts.append("service_name = :svc")
+        where_parts.append("service_name = %(svc)s")
         params["svc"] = service_name
     if region:
         if region not in _ALLOWED_REGIONS:
             return []
-        where_parts.append("region = :reg")
+        where_parts.append("region = %(reg)s")
         params["reg"] = region
     if category:
         if category not in _ALLOWED_CATEGORIES:
             return []
-        where_parts.append("category = :cat")
+        where_parts.append("category = %(cat)s")
         params["cat"] = category
     where = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
     sql = f"""
         SELECT incident_id, service_name, category, severity, region,
-               TO_CHAR(occurred_at, 'YYYY-MM-DD HH24:MI') AS occurred_at,
+               TO_CHAR(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') AS occurred_at,
                summary,
-               VECTOR_DISTANCE(embedding, :v, COSINE) AS distance
+               embedding <=> %(v)s AS distance
         FROM incidents
         {where}
-        ORDER BY VECTOR_DISTANCE(embedding, :v, COSINE)
-        FETCH FIRST :k ROWS ONLY
+        ORDER BY embedding <=> %(v)s
+        LIMIT %(k)s
     """
     with connection() as conn, conn.cursor() as cur:
         cur.execute(sql, params)
@@ -162,21 +164,13 @@ def _get_runbooks_for_incident_impl(incident_id: int) -> list[dict]:
             SELECT r.runbook_id, r.title, r.category, r.body
             FROM incident_runbooks ir
             JOIN runbooks r ON r.runbook_id = ir.runbook_id
-            WHERE ir.incident_id = :iid
+            WHERE ir.incident_id = %(iid)s
             ORDER BY r.runbook_id
             """,
-            iid=incident_id,
+            {"iid": incident_id},
         )
         cols = [c[0].lower() for c in cur.description]
-        out: list[dict] = []
-        for row in cur.fetchall():
-            d = dict(zip(cols, row, strict=True))
-            # CLOB → str so the LLM can read it.
-            body = d.get("body")
-            if body is not None and hasattr(body, "read"):
-                d["body"] = body.read()
-            out.append(d)
-        return out
+        return [dict(zip(cols, row, strict=True)) for row in cur.fetchall()]
 
 
 @tool
@@ -206,9 +200,9 @@ def _get_service_owner_impl(service_name: str) -> dict | None:
             """
             SELECT service_id, service_name, owner_team, on_call_handle, tier
             FROM services
-            WHERE service_name = :svc
+            WHERE service_name = %(svc)s
             """,
-            svc=service_name,
+            {"svc": service_name},
         )
         row = cur.fetchone()
         if row is None:

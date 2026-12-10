@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Oracle and/or its affiliates.
 # Licensed under the Universal Permissive License v 1.0
 # as shown at https://oss.oracle.com/licenses/upl/.
+# Modified by palak: PostgreSQL + pgvector instead of Oracle 26ai.
 """5 golden retrieval tests — Phase 5 of demo-todo.md.
 
 These exercise the four tools' `_impl` functions directly (no LLM). They depend
@@ -21,7 +22,7 @@ from copilot.agent.tools import (
     _get_service_owner_impl,
 )
 
-pytestmark = [pytest.mark.integration, pytest.mark.requires_oracle]
+pytestmark = [pytest.mark.integration, pytest.mark.requires_db]
 
 CANONICAL_QUERY = "payment-service p99 latency spiked to 8s, started 14:32 UTC, only us-east"
 

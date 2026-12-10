@@ -1,30 +1,27 @@
-"""Smoke test: prove the venv can reach Oracle 26ai and call vector functions.
+"""Smoke test: prove the venv can reach PostgreSQL and that pgvector is installed.
 
 Run from the repo root with the venv active:
     python scripts/smoke_test.py
 """
-import oracledb
+import os
+import sys
 
-DSN = "localhost:1521/FREEPDB1"
-USER = "system"
-PASSWORD = "Welcome_123"
+import psycopg
 
-with oracledb.connect(user=USER, password=PASSWORD, dsn=DSN) as conn:
-    print(f"oracledb {oracledb.__version__} | thin mode = {conn.thin}")
+DSN = os.environ.get("DATABASE_URL", "postgresql://copilot:copilot@localhost:5433/copilot")
+
+with psycopg.connect(DSN) as conn:
+    print(f"psycopg  {psycopg.__version__}")
 
     with conn.cursor() as cur:
-        cur.execute("SELECT BANNER_FULL FROM v$version WHERE ROWNUM = 1")
-        print("server :", cur.fetchone()[0])
+        cur.execute("SHOW server_version")
+        print("postgres:", cur.fetchone()[0])
 
-        cur.execute(
-            """
-            SELECT VECTOR_DISTANCE(
-                TO_VECTOR('[1,2,3]', 3, FLOAT32),
-                TO_VECTOR('[4,5,6]', 3, FLOAT32),
-                COSINE
-            ) FROM dual
-            """
-        )
-        print("cosine :", cur.fetchone()[0])
+        cur.execute("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+        row = cur.fetchone()
+        if row is None:
+            print("pgvector: not installed — run `python -m copilot.db.init_db`")
+            sys.exit(1)
+        print("pgvector:", row[0])
 
 print("OK")

@@ -1,23 +1,27 @@
 # Copyright (c) 2026 Oracle and/or its affiliates.
 # Licensed under the Universal Permissive License v 1.0
 # as shown at https://oss.oracle.com/licenses/upl/.
+# Modified by palak: PostgreSQL + pgvector instead of Oracle 26ai.
 
 services:
-  oracle:
-    image: container-registry.oracle.com/database/free:23.26.1.0
-    container_name: oracle26ai
+  db:
+    image: pgvector/pgvector:pg17
     environment:
-      ORACLE_PWD: Welcome_123
+      POSTGRES_USER: copilot
+      POSTGRES_PASSWORD: copilot
+      POSTGRES_DB: copilot
     ports:
-      - "1521:1521"
+      - "5433:5432"
     volumes:
-      - oracle26ai-data:/opt/oracle/oradata
+      - copilot-pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "sh", "-c", "echo exit | sqlplus -S system/$$ORACLE_PWD@FREEPDB1 | grep -q Connected"]
-      interval: 30s
-      timeout: 10s
-      retries: 30
-      start_period: 5m
+      # -h 127.0.0.1: the image's first-start init server listens only on the
+      # unix socket, so probing TCP avoids reporting "ready" too early.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U copilot -d copilot"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
 
 volumes:
-  oracle26ai-data:
+  copilot-pgdata:

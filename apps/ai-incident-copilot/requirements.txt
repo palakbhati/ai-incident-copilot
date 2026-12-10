@@ -1,14 +1,15 @@
 # AI Incident Copilot — runtime dependencies
 # Tested with Python 3.10+
 
-# Oracle AI Database driver (thin mode — no Instant Client needed)
-oracledb>=2.5.0
+# PostgreSQL driver + pool, pgvector type adapters, numpy for float32 vectors
+psycopg[binary]>=3.2.0
+psycopg-pool>=3.2.0
+pgvector>=0.3.0
+numpy>=1.26.0
 
-# LangChain core + the dedicated Oracle integration (peer apps in this hub
-# use langchain-oracledb, not the older OracleVS in langchain-community)
+# LangChain core + Ollama integration
 langchain>=0.3.0
 langchain-core>=0.3.0
-langchain-oracledb>=0.1.0
 langchain-ollama>=0.2.0
 
 # Local embedding model — MiniLM, 384-dim
