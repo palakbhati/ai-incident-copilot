@@ -14,12 +14,8 @@ and the answer is written by a hosted LLM: Google Gemini by default, Mistral as 
 [![LangChain](https://img.shields.io/badge/LangChain-1.x-1c3c3c.svg?style=flat-square)](https://python.langchain.com/)
 [![Gemini API](https://img.shields.io/badge/LLM-Gemini%20API-8e75b2.svg?style=flat-square&logo=googlegemini&logoColor=white)](https://ai.google.dev/gemini-api/docs)
 [![Mistral API](https://img.shields.io/badge/optional-Mistral%20API-fa520f.svg?style=flat-square)](https://docs.mistral.ai/)
-[![License: UPL](https://img.shields.io/badge/license-UPL--1.0-2ea44f.svg?style=flat-square)](https://oss.oracle.com/licenses/upl/)
 
 </div>
-
-> This is a modified version of [rahulwagh/ai-incident-copilot](https://github.com/rahulwagh/ai-incident-copilot).
-> See [Changes from the original](#changes-from-the-original).
 
 ---
 
@@ -539,39 +535,4 @@ Values exported in your shell take precedence over `.env`.
 
 ---
 
-## Changes from the original
 
-This project is based on [rahulwagh/ai-incident-copilot](https://github.com/rahulwagh/ai-incident-copilot),
-Copyright (c) 2026 Oracle and/or its affiliates, licensed under the
-[Universal Permissive License v1.0](https://oss.oracle.com/licenses/upl/) (UPL-1.0).
-Credit for the original design, the agent, the tools, the seed data and the UI goes to that project.
-
-Modified by palak. Source files that were changed keep their original copyright header and
-add a `Modified by palak` line under it. Table names, column names, tool names and function
-signatures are unchanged.
-
-| Change | Why |
-| ------ | --- |
-| **Oracle Database 26ai replaced with PostgreSQL 17 + pgvector.** `schema.sql` rewritten (`vector(384)`, HNSW with `vector_cosine_ops`), `connection.py` uses a psycopg 3 pool, the tools use `<=>`, `LIMIT` and `%(name)s` parameters. | The `pgvector/pgvector:pg17` image is small and ready in seconds, with no special user, tablespace or vector-memory setup. PostgreSQL and pgvector are open source and widely available. |
-| **New `init_db.py`; `setup_db.sh` and `docker-compose.yml` rewritten.** | One command applies the schema. `init_db` creates the `vector` extension before the connection pool registers the pgvector types. |
-| **Seeder uses `TRUNCATE ... RESTART IDENTITY` and timezone-aware timestamps (`timestamptz`).** | Re-seeding gives the same ids every time; times are stored and shown in UTC. |
-| **Ollama (Llama 3.1 8B) replaced with hosted LLM APIs: Gemini by default, Mistral via `LLM_PROVIDER`.** | No local model to download or run (no 5 GB model, no GPU or large RAM needed), and both providers offer free tiers. Trade-off: an API key and internet access are needed, and prompts are sent to the provider. |
-| **Client-side rate limiters, retries and error mapping (429 / 502) in the API.** | Free tiers allow only a few requests per second or minute; users get a clear message and `Retry-After` instead of a stack trace. |
-| **Final answers from Gemini converted to plain text in the agent.** | Gemini 3+ models return content as blocks, which would otherwise show up as a raw list in the answer. |
-| **`/healthz` reports `llm_key`; the API warns at startup if the selected provider's key is missing.** | A missing key is visible before the first request fails. |
-| **Streamlit UI shows the API's error message and the active model; it says when the API is not running.** | Errors are readable, and the caption no longer names the old stack. |
-| **Removed `rag/vectorstore.py` and the `oracledb` / `langchain-oracledb` / `langchain-ollama` dependencies.** | Nothing imported the vector-store wrapper, and the Oracle and Ollama packages are no longer used. |
-| **`prewarm.sh` reduced to the API warm-up call.** | The Oracle container and Ollama steps no longer apply. |
-| **CI runs against a pgvector service container: ruff, `init_db`, seed, pytest.** | The retrieval tests now run in CI instead of only locally. |
-| **Docs rewritten; the old screenshots and architecture images were removed.** | They showed the Oracle / Ollama stack. |
-
----
-
-## License
-
-Copyright (c) 2026 Oracle and/or its affiliates.
-
-Licensed under the Universal Permissive License v 1.0
-as shown at <https://oss.oracle.com/licenses/upl/>.
-
-Modifications by palak are described in [Changes from the original](#changes-from-the-original).
