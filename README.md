@@ -2,23 +2,24 @@
 
 # AI Incident Copilot
 
-**Your on-call assistant — running entirely on your laptop.**
+**Your on-call assistant, grounded in your team's own incident history.**
 
 A Retrieval-Augmented Generation agent that turns a 3 AM page into a cited answer:
-the right runbook, the closest past incident, and the on-call handle to wake up next.
-No API keys. No internet. Zero dollars per query.
+the closest past incident, the runbook the team followed last time, and the on-call handle to wake up next.
+Vector search runs in PostgreSQL + pgvector on your machine, embeddings are computed locally,
+and the answer is written by a hosted LLM: Google Gemini by default, Mistral as an option.
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-3776ab.svg?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![Oracle 26ai](https://img.shields.io/badge/Oracle-26ai-f80000.svg?style=flat-square&logo=oracle&logoColor=white)](https://www.oracle.com/database/26ai/)
+[![PostgreSQL 17 + pgvector](https://img.shields.io/badge/PostgreSQL%2017-pgvector-4169e1.svg?style=flat-square&logo=postgresql&logoColor=white)](https://github.com/pgvector/pgvector)
 [![LangChain](https://img.shields.io/badge/LangChain-1.x-1c3c3c.svg?style=flat-square)](https://python.langchain.com/)
-[![Llama 3.1](https://img.shields.io/badge/Llama-3.1%208B-0866ff.svg?style=flat-square)](https://ollama.com/library/llama3.1)
+[![Gemini API](https://img.shields.io/badge/LLM-Gemini%20API-8e75b2.svg?style=flat-square&logo=googlegemini&logoColor=white)](https://ai.google.dev/gemini-api/docs)
+[![Mistral API](https://img.shields.io/badge/optional-Mistral%20API-fa520f.svg?style=flat-square)](https://docs.mistral.ai/)
 [![License: UPL](https://img.shields.io/badge/license-UPL--1.0-2ea44f.svg?style=flat-square)](https://oss.oracle.com/licenses/upl/)
 
 </div>
 
-<p align="center">
-  <img src="apps/ai-incident-copilot/img/streamlit-hero.png" alt="AI Incident Copilot — agent answer with cited incident, runbook, and on-call handle" width="900" />
-</p>
+> This is a modified version of [rahulwagh/ai-incident-copilot](https://github.com/rahulwagh/ai-incident-copilot).
+> See [Changes from the original](#changes-from-the-original).
 
 ---
 
@@ -34,37 +35,44 @@ You don't want to start from scratch. You want your on-call assistant to immedia
 The catch: past incidents and runbooks almost never use the same words as your new alert.
 A `LIKE '%checkout%'` query finds nothing. Keyword search hits the wall.
 
-This project shows what happens when you replace keyword search with **vector search** —
-backed by **Oracle 26ai's converged engine** so structured filters and semantic similarity
-live in the *same* SQL query — and let a **LangChain agent** drive **Llama 3.1** through it
-to write the answer.
-
-All on your laptop. All offline. All free.
+This project replaces keyword search with **vector search** in **PostgreSQL + pgvector**,
+so structured filters (service, region, category) and semantic similarity live in the
+*same* SQL query. A **LangChain agent** drives an LLM through four tools over that data
+and writes the answer, citing the incidents and runbooks it used.
 
 ---
 
 ## What It Does
 
 You type a free-text alert. The agent grounds itself in your team's history,
-not the public internet, and writes back something like this:
+not the public internet, and writes back a cited answer.
 
-```text
-Based on past incident history (incident_id: 108), the most likely cause is
-thread-pool saturation or downstream connection-pool exhaustion.
+This is a **real run** with `gemini-4-hydrogen` for the alert above, as returned by
+`POST /diagnose`. The answer is Markdown, shown here rendered, as the UI displays it:
 
-Next steps from the playbook the team used last time:
-  1. Confirm the spike is regional via the per-region latency dashboard.
-  2. Check thread-pool saturation and downstream connection-pool metrics —
-     exhausted pools manifest as p99 spikes with flat CPU.
-  3. Inspect GC pause times. Pauses >500ms indicate heap pressure;
-     correlate with deploys.
+> **Likely Cause:** Based on past single-region latency incident **incident_id 8** (`payment-service` latency in `us-east`), a regional p99 spike like this is typically caused by thread-pool saturation, exhausted downstream connection pools (p99 spikes with flat CPU), or GC heap pressure (>500ms pauses).
+>
+> **Next Steps** (from runbooks **Diagnose p99 latency spike (single-region)** and **Tune connection pools for downstream services**):
+> 1. Confirm the spike is isolated to `us-east` using the per-region latency dashboard, then check thread-pool saturation, downstream connection-pool metrics, and GC pause times (>500ms correlated with recent deploys).
+> 2. If a downstream dependency is the bottleneck, double its client connection pool size in steps (observing for 5 minutes between increases) and add a fast-fail threshold above your p99 SLO.
+> 3. Perform a rolling restart of affected pods in `us-east` to clear any stuck connections.
+> 4. Once mitigated, persist any connection pool changes in `deploy.yaml` and the runbook.
+>
+> **Who to Page:** Page **payments-core** via **@payments-oncall** (tier 0 owner of `payment-service`).
 
-Page: @payments-oncall  (service tier: critical)
+The tool calls the agent made in that run, in order:
+
+```json
+[
+  {"name": "find_similar_incidents_filtered", "args": {"service_name": "payment-service", "category": "latency", "query": "p99 latency spiked to 8s", "region": "us-east"}},
+  {"name": "get_service_owner", "args": {"service_name": "payment-service"}},
+  {"name": "get_runbooks_for_incident", "args": {"incident_id": 8}}
+]
 ```
 
-Behind the scenes it ran a vector search, picked the closest past incident,
-joined to the runbook the team actually followed, looked up service ownership —
-and cited every fact it used.
+It pulled the service, category and region out of the alert for a filtered vector search,
+looked up the service owner, fetched the runbooks linked to the closest past incident, and
+cited every fact it used. Wording and tool order can differ between runs and models.
 
 ---
 
@@ -75,13 +83,13 @@ and cited every fact it used.
 - [The Stack](#the-stack)
 - [Quick Start](#quick-start)
 - [How It Works](#how-it-works)
-  - [Ingestion — fill the cabinet](#ingestion--fill-the-cabinet)
-  - [Query — pull pages, write answer](#query--pull-pages-write-answer)
 - [Project Layout](#project-layout)
 - [Sample Queries](#sample-queries)
 - [Configuration](#configuration)
+- [API](#api)
 - [Testing](#testing)
 - [Troubleshooting](#troubleshooting)
+- [Changes from the original](#changes-from-the-original)
 - [License](#license)
 
 </details>
@@ -90,95 +98,92 @@ and cited every fact it used.
 
 ## Architecture
 
-```
-                        ┌──────────────────────────────────┐
-   user (browser)  ───▶ │  Streamlit UI            :8501   │
-                        └──────────────┬───────────────────┘
-                                       │  HTTP
-                                       ▼
-                        ┌──────────────────────────────────┐
-                        │  FastAPI  /diagnose      :8000   │
-                        └──────────────┬───────────────────┘
-                                       │  invoke
-                                       ▼
-                  ┌──────────────────────────────────────────┐
-                  │  LangChain Agent  (ReAct loop)           │
-                  │                                          │
-                  │   reasoning ──▶  Llama 3.1 8B  via       │
-                  │                  Ollama           :11434 │
-                  │                                          │
-                  │   tools                                  │
-                  │     find_similar_incidents           ────┼───┐
-                  │     find_similar_incidents_filtered  ────┼───┤
-                  │     get_runbooks_for_incident        ────┼───┤
-                  │     get_service_owner                ────┼───┤
-                  └──────────────────────────────────────────┘   │
-                                                                 ▼
-                  ┌──────────────────────────────────────────────────┐
-                  │  Oracle Database 26ai      (Docker)       :1521  │
-                  │                                                  │
-                  │  incidents.embedding   VECTOR(384, FLOAT32)+HNSW │
-                  │  runbooks.embedding    VECTOR(384, FLOAT32)+HNSW │
-                  │  services              relational metadata      │
-                  │  incident_runbooks     join table                │
-                  └──────────────────────────────────────────────────┘
+```text
+  user (browser)
+        |
+        v
+  +---------------------------------+
+  |  Streamlit UI          :8501    |
+  +---------------------------------+
+        |  HTTP
+        v
+  +---------------------------------+
+  |  FastAPI  /diagnose    :8000    |
+  |           /healthz              |
+  +---------------------------------+
+        |  invoke
+        v
+  +-------------------------------------------------+
+  |  LangChain agent (create_agent, ReAct loop)     |------ HTTPS ------ Gemini API (default)
+  |                                                 |                    or Mistral API,
+  |  tools:                                         |                    chosen by LLM_PROVIDER
+  |    find_similar_incidents                       |
+  |    find_similar_incidents_filtered              |
+  |    get_runbooks_for_incident                    |
+  |    get_service_owner                            |
+  |                                                 |
+  |  query embedding: MiniLM (sentence-transformers,|
+  |  runs locally, 384 dims)                        |
+  +-------------------------------------------------+
+        |  SQL (psycopg 3 pool)
+        v
+  +-------------------------------------------------+
+  |  PostgreSQL 17 + pgvector  (Docker)   :5433     |
+  |                                                 |
+  |  incidents.embedding   vector(384) + HNSW       |
+  |  runbooks.embedding    vector(384) + HNSW       |
+  |  services              relational metadata      |
+  |  incident_runbooks     join table               |
+  +-------------------------------------------------+
 ```
 
-Every component on this diagram runs on the same Mac — no internet, no cloud APIs.
+Everything except the LLM runs on your machine. The LLM call goes over the internet to
+the selected provider, so the prompt (your alert text plus the retrieved incidents and
+runbooks) is sent to that provider.
 
 ---
 
 ## The Stack
 
-| Layer        | Tool                              | Role in this project                                            |
-| ------------ | --------------------------------- | --------------------------------------------------------------- |
-| Database     | **Oracle Database 26ai**          | Vector search + relational filters + JSON, in one SQL query     |
-| Orchestrator | **LangChain** (`langchain` 1.x)   | Agent loop, tool routing, prompt composition                    |
-| Oracle ↔ LC  | **`langchain-oracledb`**          | `OracleVS` / `OracleEmbeddings` / `OracleTextSplitter`          |
-| LLM          | **Llama 3.1 8B**                  | Generates the cited answer (the "brain")                        |
-| LLM runtime  | **Ollama**                        | Runs Llama locally; HTTP API on `:11434`                        |
-| Embeddings   | **`sentence-transformers`**       | `all-MiniLM-L6-v2`, 384 dims — turns text into vectors locally  |
-| API          | **FastAPI** + **Uvicorn**         | `POST /diagnose`, `GET /healthz`                                |
-| UI           | **Streamlit**                     | Browser chat surface for the demo                               |
+| Layer        | Tool                                    | Role in this project                                                 |
+| ------------ | --------------------------------------- | -------------------------------------------------------------------- |
+| Database     | **PostgreSQL 17 + pgvector**            | Vector search and relational filters in one SQL query                |
+| DB driver    | **psycopg 3** + `psycopg-pool`          | Connection pool; `pgvector.psycopg` adapts numpy arrays to `vector`  |
+| Orchestrator | **LangChain** 1.x (`create_agent`)      | Agent loop, tool routing, prompt composition                         |
+| LLM          | **Gemini API** (`gemini-4-hydrogen`)    | Default provider, via `langchain-google-genai`                       |
+| LLM (option) | **Mistral API** (`mistral-small-latest`)| Alternative provider, via `langchain-mistralai`                      |
+| Embeddings   | **sentence-transformers**               | `all-MiniLM-L6-v2`, 384 dims, computed locally on CPU                |
+| API          | **FastAPI** + **Uvicorn**               | `POST /diagnose`, `GET /healthz`                                     |
+| UI           | **Streamlit**                           | Browser surface for the demo                                         |
 
 ---
 
 ## Quick Start
 
-> Prereqs: Docker 20.10+, Python 3.10+, [Ollama](https://ollama.com/download), and ~15 GB free disk
-> (Oracle image ~9 GB on disk, `llama3.1:8b` ~5 GB).
+> Prereqs: Docker with Compose v2, Python 3.10+, about 3 GB free disk (PyTorch for the
+> embedding model is the largest part), and an API key for the LLM provider you use:
+> a [Gemini API key](https://aistudio.google.com/apikey) (default) or a
+> [Mistral API key](https://console.mistral.ai).
 
-All commands run from `apps/ai-incident-copilot/`.
-
-### 1. Boot Oracle 26ai
-
-```bash
-bash scripts/setup_db.sh
-```
-
-Pulls `container-registry.oracle.com/database/free:23.26.1.0`, starts it as `oracle26ai`
-on `localhost:1521`, persists data on a named volume, and waits until the listener
-actually accepts connections (not just until a log banner appears — see [Troubleshooting](#troubleshooting)).
-
-### 2. Start Ollama and pull the model
+All commands run from `apps/ai-incident-copilot/`, with `PYTHONPATH=src` for the Python modules.
+For a longer walkthrough with a check after every step, see
+[installation-instructions.md](installation-instructions.md).
 
 ```bash
-brew services start ollama          # macOS
-ollama pull llama3.1:8b
+cd apps/ai-incident-copilot
 ```
 
-If you're on 8 GB RAM, swap to `llama3.2:3b`. The model name is the only change.
-
-### 3. Configure
+### 1. Start PostgreSQL + pgvector
 
 ```bash
-cp .env.example .env
+docker compose up -d
+docker compose ps          # wait until the "db" service shows (healthy)
 ```
 
-The defaults work out of the box for a fresh setup. Override the DB password or
-Ollama URL if you've changed them.
+This starts `pgvector/pgvector:pg17` as the `db` service on `localhost:5433`
+(user, password and database are all `copilot`) with data on a named volume.
 
-### 4. Install Python dependencies
+### 2. Install Python dependencies
 
 ```bash
 python3 -m venv .venv
@@ -186,64 +191,86 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 5. Apply schema and seed
+On a machine without a GPU you can save a few GB by installing the CPU build of PyTorch first:
+`pip install torch --index-url https://download.pytorch.org/whl/cpu`.
+
+### 3. Configure
+
+```bash
+cp .env.example .env
+```
+
+Open `.env` and set `GEMINI_API_KEY`. To use Mistral instead, set `LLM_PROVIDER=mistral`
+and `MISTRAL_API_KEY`. Everything else works with the defaults. See [Configuration](#configuration).
+
+### 4. Apply the schema
+
+```bash
+PYTHONPATH=src python -m copilot.db.init_db
+```
+
+Creates the `vector` extension, then drops and recreates the four tables and their indexes.
+
+`bash scripts/setup_db.sh` does steps 1 and 4 in one go: it runs `docker compose up -d db`,
+waits for `pg_isready`, then runs `init_db`.
+
+### 5. Seed the demo data
 
 ```bash
 PYTHONPATH=src python -m copilot.db.seed
 ```
 
-Idempotent — re-running drops and re-creates the demo tables.
-Result: **50 incidents · 15 runbooks · 20 services · 107 incident-runbook links**, ready to query.
+Embeds and inserts **50 incidents, 15 runbooks, 20 services and 107 incident-runbook links**,
+ending with `[seed] done: 20 services, 50 incidents, 15 runbooks, links built by category.`
+The first run downloads the MiniLM model (about 90 MB). Re-running is safe: it truncates
+the tables and starts again from id 1.
 
 ### 6. Run it
 
 ```bash
-# Terminal 1 — FastAPI backend
+# Terminal 1: FastAPI backend
 PYTHONPATH=src uvicorn copilot.api.main:app --reload --port 8000
 
-# Terminal 2 — Streamlit UI
+# Terminal 2: Streamlit UI
 PYTHONPATH=src streamlit run src/copilot/ui/app.py --server.port 8501
 ```
 
-Open <http://localhost:8501>. Type a question. Watch the agent show its work.
+Check the backend: `curl -s http://127.0.0.1:8000/healthz` should return
+`{"status":"ok","llm_key":true}`. If `llm_key` is `false`, the API key for the
+selected provider is missing (the API also logs a warning at startup).
 
-<p align="center">
-  <img src="apps/ai-incident-copilot/img/streamlit-initial.png" alt="Streamlit landing page with three inline sample-query buttons above the input" width="900" />
-</p>
+Open <http://localhost:8501>, click a sample query, press **Diagnose**, and watch the agent show its work.
 
 ---
 
 ## How It Works
 
-There are two distinct flows, and confusing them is the #1 RAG misconception.
-**Nothing here trains a model.** Llama's weights never change. We just stuff its
-prompt with the right context at query time.
+There are two distinct flows, and confusing them is the most common RAG misconception.
+**Nothing here trains a model.** The LLM's weights never change. The agent puts the right
+context into the prompt at query time.
 
-### Ingestion — fill the cabinet
+### Ingestion: fill the cabinet
 
-You run this once (or whenever you have new docs). It places stored chunks
-on the meaning-map.
+You run this once, or whenever you have new documents.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Docs as Source docs<br/>(incidents, runbooks)
     participant Loader as Loader script<br/>(seed.py)
-    participant Embed as Embedding model<br/>(sentence-transformers)
-    participant DB as Oracle 26ai
+    participant Embed as Embedding model<br/>(MiniLM, local)
+    participant DB as PostgreSQL + pgvector
 
     Docs->>Loader: read text
-    Loader->>Loader: split into chunks
-    Loader->>Embed: embed(chunk)
+    Loader->>Embed: embed(body)
     Embed-->>Loader: vector [0.13, -0.87, ...]
-    Loader->>DB: INSERT (id, text, vector, service, severity, ...)
-    Note over DB: HNSW index keeps "who lives where"<br/>on the meaning-map
+    Loader->>DB: INSERT (text, vector, service, severity, ...)
+    Note over DB: HNSW index (vector_cosine_ops)<br/>keeps nearest neighbours fast
 ```
 
-### Query — pull pages, write answer
+### Query: pull pages, write the answer
 
-This runs every time a user types something into the UI. The vector DB is
-**never updated** here.
+This runs every time someone presses **Diagnose**. The database is never updated here.
 
 ```mermaid
 sequenceDiagram
@@ -251,201 +278,292 @@ sequenceDiagram
     participant User
     participant UI as Streamlit UI
     participant API as FastAPI
-    participant Agent as LangChain Agent
+    participant Agent as LangChain agent
+    participant LLM as Gemini or Mistral API
     participant Embed as Embedding model
-    participant DB as Oracle 26ai
-    participant LLM as Llama 3.1<br/>(via Ollama)
+    participant DB as PostgreSQL + pgvector
 
     User->>UI: types alert
     UI->>API: POST /diagnose
     API->>Agent: invoke
+    Agent->>LLM: system prompt + question + tool definitions
+    LLM-->>Agent: call find_similar_incidents_filtered(...)
     Agent->>Embed: embed(question)
-    Embed-->>Agent: query vector
-    Agent->>DB: SELECT … ORDER BY VECTOR_DISTANCE(embedding, :q)
-    DB-->>Agent: top-5 nearest chunks
-    Agent->>LLM: prompt = system + retrieved chunks + question
+    Agent->>DB: SELECT ... ORDER BY embedding <=> query LIMIT k
+    DB-->>Agent: nearest incidents
+    Agent->>LLM: tool results
+    LLM-->>Agent: call get_runbooks_for_incident / get_service_owner
+    Agent->>DB: plain SQL lookups
+    Agent->>LLM: tool results
     LLM-->>Agent: cited answer
-    Agent-->>API: { answer, tool_calls, tool_results }
+    Agent-->>API: answer, tool_calls, tool_results
     API-->>UI: JSON
-    UI-->>User: rendered answer + citations
+    UI-->>User: answer, tool trace, incidents, runbooks, owner
 ```
 
-The UI surfaces every step the agent took — which tool it called, what arguments it passed,
-and what came back — so nothing is hidden behind the answer:
+The UI shows every step the agent took: which tool it called, with which arguments,
+and what came back, so nothing is hidden behind the answer.
 
-<p align="center">
-  <img src="apps/ai-incident-copilot/img/streamlit-tool-calls.png" alt="Expanded Tool calls panel showing the agent's ReAct sequence" width="900" />
-</p>
+A typical run makes 2 to 4 LLM calls. Each provider has a client-side rate limiter sized
+for its free tier: about 0.15 requests per second for Gemini (one call every 6.7 seconds,
+so a run takes roughly 15 to 30 seconds) and 0.9 per second for Mistral.
 
-### Why one converged DB instead of two
+### Why one database instead of two
 
-A common pattern is: relational DB for filters + a separate vector DB for similarity,
-then join in app code. With Oracle 26ai, both happen in one SQL query:
+A common pattern is a relational database for filters plus a separate vector database for
+similarity, joined in application code. With pgvector, both happen in one SQL query.
+This is the query behind `find_similar_incidents_filtered`:
 
 ```sql
-SELECT incident_id, service_name, summary,
-       VECTOR_DISTANCE(embedding, :q, COSINE) AS dist
+SELECT incident_id, service_name, category, region, summary,
+       embedding <=> %(v)s AS distance            -- cosine distance (pgvector)
 FROM   incidents
-WHERE  service_name = 'payment-service'        -- relational filter
-  AND  region = 'us-east'                      -- relational filter
-  AND  occurred_at > SYSDATE - 30              -- relational filter
-ORDER BY VECTOR_DISTANCE(embedding, :q, COSINE) -- vector ordering
-FETCH FIRST 5 ROWS ONLY;
+WHERE  service_name = %(svc)s                     -- relational filter
+  AND  region       = %(reg)s                     -- relational filter
+  AND  category     = %(cat)s                     -- relational filter
+ORDER BY embedding <=> %(v)s                      -- vector ordering
+LIMIT  %(k)s;
 ```
 
-One transaction. One source of truth. No app-level joins, no two-database sync problem.
+One transaction, one source of truth, no app-level joins and no two-database sync problem.
+Every value is a bound parameter, and `region` and `category` are checked against a whitelist
+before the query runs, so text chosen by the LLM never becomes SQL.
 
 ---
 
 ## Project Layout
 
-```
+```text
 apps/ai-incident-copilot/
-├── README.md                       you are here
-├── requirements.txt                pinned Python deps
-├── docker-compose.yml              Oracle 26ai service
-├── Dockerfile                      packages the FastAPI app
-├── .env.example                    config template (real .env is gitignored)
-│
-├── scripts/
-│   └── setup_db.sh                 idempotent: pull image, start container, bootstrap user
-│
-├── src/copilot/
-│   ├── db/
-│   │   ├── schema.sql              4 tables, 2 HNSW vector indexes, 3 B-tree indexes
-│   │   ├── connection.py           thin oracledb client
-│   │   └── seed.py                 generates 50 incidents + 15 runbooks + 20 services
-│   ├── rag/
-│   │   ├── embedder.py             sentence-transformers wrapper
-│   │   └── vectorstore.py          OracleVS via langchain-oracledb
-│   ├── agent/
-│   │   ├── tools.py                4 @tool functions, parallel _impl for tests
-│   │   └── copilot.py              ChatOllama + create_agent + system prompt
-│   ├── api/main.py                 FastAPI: /diagnose, /healthz
-│   └── ui/app.py                   Streamlit chat surface
-│
-└── tests/
-    ├── test_smoke.py               imports + schema sanity (fast)
-    └── test_retrieval.py           5 golden tests, marked `integration`
+|-- README.md                   copy of this file
+|-- requirements.txt            Python dependencies
+|-- docker-compose.yml          "db" service: pgvector/pgvector:pg17 on port 5433
+|-- Dockerfile                  packages the FastAPI app
+|-- .env.example                config template (the real .env is gitignored)
+|
+|-- scripts/
+|   |-- setup_db.sh             docker compose up, wait for pg_isready, run init_db
+|   `-- prewarm.sh              one throwaway /diagnose call to warm everything up
+|
+|-- src/copilot/
+|   |-- db/
+|   |   |-- schema.sql          4 tables, 2 HNSW vector indexes, 3 B-tree indexes
+|   |   |-- init_db.py          applies schema.sql (python -m copilot.db.init_db)
+|   |   |-- connection.py       psycopg 3 pool, pgvector types registered per connection
+|   |   `-- seed.py             50 incidents + 15 runbooks + 20 services
+|   |-- rag/
+|   |   `-- embedder.py         sentence-transformers wrapper (MiniLM, 384 dims)
+|   |-- agent/
+|   |   |-- tools.py            4 @tool functions, each with a plain _impl for tests
+|   |   `-- copilot.py          provider selection (Gemini / Mistral), create_agent, system prompt
+|   |-- api/main.py             FastAPI: /diagnose, /healthz, LLM error mapping
+|   `-- ui/app.py               Streamlit UI
+|
+`-- tests/
+    |-- test_smoke.py           imports + schema sanity (no database needed)
+    `-- test_retrieval.py       5 golden retrieval tests (seeded database, no LLM)
 ```
+
+At the repo root, `scripts/smoke_test.py` checks that Python can reach the database and
+prints the PostgreSQL and pgvector versions.
 
 ---
 
 ## Sample Queries
 
-These three are pre-tested end-to-end and live in the UI as one-click buttons.
+These three are one-click buttons in the UI.
 
-| Query                                                                          | What the agent does                                                                                                              |
-| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| `payment-service p99 latency spiked to 8s, started 14:32 UTC, only us-east`    | Extracts service + region + category from natural language → `find_similar_incidents_filtered` → runbook → on-call handle.       |
-| `OOMKilled pods on the user-profile deployment, traffic just doubled`          | Pure semantic recall (no service named in the prompt). Lands on memory-saturation incidents → triage runbook.                    |
-| `Who owns the auth-service and who's currently on call?`                       | Single tool: `get_service_owner`. Demonstrates the relational side of the same engine.                                           |
+| Button                              | Query                                                                                    | What the agent typically does                                                                                     |
+| ----------------------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| 1. Canonical (payment / us-east)    | `payment-service p99 latency spiked to 8s, started 14:32 UTC, only us-east`              | Pulls service, region and category out of the text, calls `find_similar_incidents_filtered`, then the runbooks and the owner. |
+| 2. Auth: JWKS rotation (eu-west)    | `auth-service OIDC login failures spiked after a JWKS rotation in eu-west around 10:00 UTC` | Filtered or plain semantic search lands on auth incidents, then the JWKS cache TTL runbook.                        |
+| 3. Ownership: checkout-service      | `Who owns checkout-service and who do I page?`                                           | A single relational tool, `get_service_owner`. No vector search needed.                                          |
 
-Try variations. The agent will route to the right tool combination based on what
-you actually asked for.
-
-The third query lands on a single relational tool — the same engine, no vector search needed:
-
-<p align="center">
-  <img src="apps/ai-incident-copilot/img/streamlit-service-owner.png" alt="Service-owner metrics showing auth-service owner and on-call handle" width="900" />
-</p>
+For the canonical query, the closest match is the us-east payment-service latency incident
+(`incident_id` 8 on a fresh seed, cosine distance about 0.27). The exact tool sequence
+depends on the model, so try variations and look at the tool trace.
 
 ---
 
 ## Configuration
 
-All configuration is environment-driven. Copy `.env.example` to `.env` and edit if needed.
+All configuration is environment-driven. Copy `.env.example` to `.env` in
+`apps/ai-incident-copilot/` and edit it. The API, the seeder, `init_db` and the UI all load it
+(`setup_db.sh` too, through `init_db`).
 
-| Variable           | Default                                              | Notes                                                                |
-| ------------------ | ---------------------------------------------------- | -------------------------------------------------------------------- |
-| `ORACLE_DSN`       | `localhost:1521/FREEPDB1`                            | Easy-Connect string                                                  |
-| `ORACLE_USER`      | `copilot`                                            | NOT `system` — VECTOR columns require non-SYSTEM tablespace          |
-| `ORACLE_PASSWORD`  | `Welcome_123`                                        | Demo only — change for anything real                                 |
-| `OLLAMA_BASE_URL`  | `http://127.0.0.1:11434`                             |                                                                      |
-| `OLLAMA_MODEL`     | `llama3.1:8b`                                        | `llama3.2:3b` if RAM-constrained                                     |
-| `EMBEDDING_MODEL`  | `sentence-transformers/all-MiniLM-L6-v2`             | 384 dims; matches the schema                                         |
-| `EMBEDDING_DIM`    | `384`                                                | Must match the model's output dim                                    |
+| Variable           | Default in `.env.example`                                 | Notes                                                                                                   |
+| ------------------ | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`     | `postgresql://copilot:copilot@localhost:5433/copilot`     | Required. Matches `docker-compose.yml`.                                                                 |
+| `LLM_PROVIDER`     | `gemini`                                                  | `gemini` or `mistral`. Defaults to `gemini` if unset. Any other value makes `/diagnose` fail with a clear error. |
+| `GEMINI_API_KEY`   | (empty)                                                   | Required when `LLM_PROVIDER=gemini`. Get one at <https://aistudio.google.com/apikey>.                   |
+| `GEMINI_MODEL`     | `gemini-4-hydrogen`                                       | Any Gemini model your key can use.                                                                      |
+| `MISTRAL_API_KEY`  | (empty)                                                   | Required when `LLM_PROVIDER=mistral`. Get one at <https://console.mistral.ai>.                          |
+| `MISTRAL_MODEL`    | `mistral-small-latest`                                    | Any Mistral chat model with tool calling.                                                               |
+| `EMBEDDING_MODEL`  | `sentence-transformers/all-MiniLM-L6-v2`                  | Must produce 384-dim vectors to match the `vector(384)` columns. Re-seed after changing it.            |
+| `EMBEDDING_DIM`    | `384`                                                     | Informational only: no code reads it. The dimension is fixed by `schema.sql`.                          |
+
+Only the selected provider's key is needed. The app passes `GEMINI_API_KEY` to the Gemini
+client explicitly, so a `GOOGLE_API_KEY` in your shell is not used for requests.
+
+Optional variables that are not in `.env.example`:
+
+| Variable                      | Default                  | Used by                                                      |
+| ----------------------------- | ------------------------ | ------------------------------------------------------------ |
+| `COPILOT_API_URL`             | `http://127.0.0.1:8000`  | Streamlit UI and `prewarm.sh`: where the FastAPI backend is  |
+| `COPILOT_DIAGNOSE_TIMEOUT_S`  | `180`                    | Streamlit UI: HTTP timeout for `/diagnose`                   |
+| `MAX_WAIT_S`                  | `120`                    | `setup_db.sh`: how long to wait for PostgreSQL               |
+| `PYTHON`                      | `python`                 | `setup_db.sh`: interpreter used to run `init_db`             |
+
+Model settings that are fixed in `src/copilot/agent/copilot.py`: temperature 0 for both
+providers, `max_retries` 2 for Gemini (total attempts) and 3 for Mistral (network errors only),
+and the rate limits described in [How It Works](#how-it-works).
+
+---
+
+## API
+
+| Endpoint          | Response                                                                                                  |
+| ----------------- | --------------------------------------------------------------------------------------------------------- |
+| `GET /healthz`    | `{"status": "ok", "llm_key": true}`. `llm_key` is `false` if the selected provider's key is missing.      |
+| `POST /diagnose`  | Body `{"query": "..."}`. Returns `{"answer": ..., "tool_calls": [...], "tool_results": [...]}`.           |
+
+Errors from `/diagnose` come back as JSON with a `detail` message, which the UI shows as is:
+
+| Status | When                                                                                                         |
+| ------ | ------------------------------------------------------------------------------------------------------------ |
+| 429    | The LLM provider rate-limited the request (HTTP 429, or `RESOURCE_EXHAUSTED` from Gemini). `Retry-After` is set when the provider gives one. |
+| 502    | Any other error from the LLM API (bad key, unknown model, provider outage) or the API could not be reached. The message names the provider. |
+| 500    | Everything else, including a missing API key or an invalid `LLM_PROVIDER`. Check the API logs.               |
 
 ---
 
 ## Testing
 
 ```bash
-pytest                           # unit + smoke (fast, no external services needed)
-pytest -m integration            # full stack — requires DB and Ollama running
+PYTHONPATH=src pytest                        # all tests; needs the seeded database
+PYTHONPATH=src pytest -m "not integration"   # no database needed (smoke tests only)
+ruff check --select E4,E7,E9,F src tests     # lint, same rules as CI
 ```
 
-Markers (declared at the repo root `pyproject.toml`): `integration`, `requires_oracle`, `requires_ollama`.
+`test_retrieval.py` has 5 golden tests that call the tools' `_impl` functions directly
+against the seeded database. They load the embedding model but never call an LLM, so they
+need no API key. The markers `integration` and `requires_db` are not registered in a pytest
+config, so pytest prints an "unknown mark" warning for them; it is harmless.
 
-The default `pytest` skips integration so CI stays cheap.
+CI (`.github/workflows/ai_incident_copilot_smoke.yml`) starts a `pgvector/pgvector:pg17`
+service container, installs the dependencies, runs ruff, `init_db` and the seeder, then runs
+pytest with `-m "not requires_llm"`, so any future test that needs an LLM API key is skipped.
 
 ---
 
 ## Troubleshooting
 
 <details>
-<summary><b>Container starts but vector indexes fail with ORA-51962</b></summary>
+<summary><b>Port 5433 is already in use</b></summary>
 
-The Oracle 26ai Free image ships with `vector_memory_size = 0`. Any
-`CREATE VECTOR INDEX … ORGANIZATION INMEMORY NEIGHBOR GRAPH` (HNSW) needs a
-non-zero pool. Fix once, persist via SPFILE, restart the container:
-
-```bash
-docker exec -i oracle26ai sqlplus -S -L sys/Welcome_123@localhost:1521/FREE as sysdba <<'SQL'
-ALTER SYSTEM SET vector_memory_size = 512M SCOPE=SPFILE;
-EXIT;
-SQL
-
-docker restart oracle26ai
-```
-
-512M is plenty for the demo dataset; bump to 1G if you scale to thousands of rows.
-
-</details>
-
-<details>
-<summary><b>schema.sql fails with ORA-43853 when connected as <code>system</code></b></summary>
-
-VECTOR columns require automatic segment space management. The SYSTEM tablespace
-uses manual SSM and rejects them. Connect as the `copilot` user (default tablespace
-`USERS`, ASSM-enabled) — `setup_db.sh` bootstraps this user idempotently.
-
-</details>
-
-<details>
-<summary><b><code>setup_db.sh</code> hangs after macOS sleep/wake</b></summary>
-
-The original "wait for log banner" pattern is fragile after Docker Desktop's VM
-resumes from suspend — `docker logs` can return stale or never-completing streams.
-
-The shipped probe runs `SELECT 1 FROM DUAL` through SQL\*Plus in silent mode and
-greps for the column-header divider that always appears for a successful query.
-Each call is independent and sub-second.
-
-</details>
-
-<details>
-<summary><b>First Ollama call is slow (~28 s)</b></summary>
-
-Ollama loads the model into memory on the first call. Subsequent calls are ~1.7 s.
-Pre-warm before recording or demoing:
+`docker compose up` fails with `Bind for 0.0.0.0:5433 failed: port is already allocated`.
+Find what holds the port:
 
 ```bash
-curl -s http://127.0.0.1:11434/api/generate \
-  -d '{"model":"llama3.1:8b","prompt":"warm","stream":false}' >/dev/null
+docker ps --format '{{.Names}}  {{.Ports}}' | grep 5433
+sudo lsof -iTCP:5433 -sTCP:LISTEN          # macOS / Linux, for non-Docker processes
 ```
+
+Stop that process, or move this project to another port: change `"5433:5432"` in
+`docker-compose.yml` (for example to `"5434:5432"`) and the port in `DATABASE_URL` in `.env`
+to match. `setup_db.sh` and the root `scripts/smoke_test.py` assume 5433 unless
+`DATABASE_URL` is set.
 
 </details>
 
 <details>
-<summary><b>Llama 3.1 misinterprets "RAG"</b></summary>
+<summary><b>Database container not running (PoolTimeout, connection refused)</b></summary>
 
-The bare acronym is ambiguous — Llama will sometimes answer with the immunology
-gene (*Recombinase-Activating Gene*) instead of *Retrieval-Augmented Generation*.
-The agent's system prompt always uses the full term in context, but if you talk
-to the model directly, spell it out.
+Symptoms: `psycopg_pool.PoolTimeout: couldn't get a connection after 30.00 sec` from the API
+or the seeder, or `connection refused` on port 5433. The container stops when Docker
+restarts or the machine reboots.
+
+```bash
+docker compose ps -a              # is "db" exited?
+docker compose up -d              # start it again; data is kept in the volume
+docker compose logs --tail 20 db  # if it does not become healthy
+```
+
+If the error says `type "vector" does not exist` or `relation "incidents" does not exist`,
+the schema was never applied to this volume: run `PYTHONPATH=src python -m copilot.db.init_db`
+and then the seeder.
 
 </details>
+
+<details>
+<summary><b>Gemini returns 429 (rate limit, RESOURCE_EXHAUSTED)</b></summary>
+
+The UI shows `/diagnose failed (HTTP 429): Gemini API rate limit reached (RESOURCE_EXHAUSTED)`,
+often with `Retry after N s`. Free-tier keys have per-minute and per-day request limits,
+and one diagnosis makes several LLM calls.
+
+- Wait for the time shown and retry. The Google client already retries once before giving up.
+- Avoid pressing **Diagnose** repeatedly; the built-in limiter already spaces calls about 6.7 s apart.
+- If the per-day quota is used up, wait for the reset, switch to `LLM_PROVIDER=mistral`, or use
+  a key with higher limits.
+
+</details>
+
+<details>
+<summary><b>Wrong or unavailable GEMINI_MODEL</b></summary>
+
+The UI shows `/diagnose failed (HTTP 502): Gemini API returned NOT_FOUND (HTTP 404).`
+The model name in `GEMINI_MODEL` does not exist or your key cannot use it. Check the exact
+model id in the [Gemini API model list](https://ai.google.dev/gemini-api/docs/models) or in
+Google AI Studio, set it in `.env`, and restart the API (the model is created once per process).
+The UI caption shows the model name it read from `.env`.
+
+</details>
+
+<details>
+<summary><b>Empty or missing .env</b></summary>
+
+Symptoms:
+- `/healthz` returns `"llm_key": false`, and uvicorn prints this at startup:
+  `WARNING:  GEMINI_API_KEY is not set (LLM_PROVIDER=gemini): /diagnose will return HTTP 500 until it is. Add it to .env (see .env.example) and restart the API.`
+- `/diagnose` returns HTTP 500.
+- The seeder or `init_db` fails with `KeyError: 'DATABASE_URL'`.
+
+Fix: create `.env` in `apps/ai-incident-copilot/` (`cp .env.example .env`), fill in
+`DATABASE_URL` and the key for your provider, and restart the API. The code looks for `.env`
+starting from its own folder (`src/copilot/...`) and moving up, so the file must be in
+`apps/ai-incident-copilot/` (or a parent folder), not wherever you run the command from.
+Values exported in your shell take precedence over `.env`.
+
+</details>
+
+---
+
+## Changes from the original
+
+This project is based on [rahulwagh/ai-incident-copilot](https://github.com/rahulwagh/ai-incident-copilot),
+Copyright (c) 2026 Oracle and/or its affiliates, licensed under the
+[Universal Permissive License v1.0](https://oss.oracle.com/licenses/upl/) (UPL-1.0).
+Credit for the original design, the agent, the tools, the seed data and the UI goes to that project.
+
+Modified by palak. Source files that were changed keep their original copyright header and
+add a `Modified by palak` line under it. Table names, column names, tool names and function
+signatures are unchanged.
+
+| Change | Why |
+| ------ | --- |
+| **Oracle Database 26ai replaced with PostgreSQL 17 + pgvector.** `schema.sql` rewritten (`vector(384)`, HNSW with `vector_cosine_ops`), `connection.py` uses a psycopg 3 pool, the tools use `<=>`, `LIMIT` and `%(name)s` parameters. | The `pgvector/pgvector:pg17` image is small and ready in seconds, with no special user, tablespace or vector-memory setup. PostgreSQL and pgvector are open source and widely available. |
+| **New `init_db.py`; `setup_db.sh` and `docker-compose.yml` rewritten.** | One command applies the schema. `init_db` creates the `vector` extension before the connection pool registers the pgvector types. |
+| **Seeder uses `TRUNCATE ... RESTART IDENTITY` and timezone-aware timestamps (`timestamptz`).** | Re-seeding gives the same ids every time; times are stored and shown in UTC. |
+| **Ollama (Llama 3.1 8B) replaced with hosted LLM APIs: Gemini by default, Mistral via `LLM_PROVIDER`.** | No local model to download or run (no 5 GB model, no GPU or large RAM needed), and both providers offer free tiers. Trade-off: an API key and internet access are needed, and prompts are sent to the provider. |
+| **Client-side rate limiters, retries and error mapping (429 / 502) in the API.** | Free tiers allow only a few requests per second or minute; users get a clear message and `Retry-After` instead of a stack trace. |
+| **Final answers from Gemini converted to plain text in the agent.** | Gemini 3+ models return content as blocks, which would otherwise show up as a raw list in the answer. |
+| **`/healthz` reports `llm_key`; the API warns at startup if the selected provider's key is missing.** | A missing key is visible before the first request fails. |
+| **Streamlit UI shows the API's error message and the active model; it says when the API is not running.** | Errors are readable, and the caption no longer names the old stack. |
+| **Removed `rag/vectorstore.py` and the `oracledb` / `langchain-oracledb` / `langchain-ollama` dependencies.** | Nothing imported the vector-store wrapper, and the Oracle and Ollama packages are no longer used. |
+| **`prewarm.sh` reduced to the API warm-up call.** | The Oracle container and Ollama steps no longer apply. |
+| **CI runs against a pgvector service container: ruff, `init_db`, seed, pytest.** | The retrieval tests now run in CI instead of only locally. |
+| **Docs rewritten; the old screenshots and architecture images were removed.** | They showed the Oracle / Ollama stack. |
 
 ---
 
@@ -455,3 +573,5 @@ Copyright (c) 2026 Oracle and/or its affiliates.
 
 Licensed under the Universal Permissive License v 1.0
 as shown at <https://oss.oracle.com/licenses/upl/>.
+
+Modifications by palak are described in [Changes from the original](#changes-from-the-original).

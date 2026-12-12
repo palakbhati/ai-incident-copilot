@@ -20,7 +20,7 @@ with psycopg.connect(DSN) as conn:
         cur.execute("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
         row = cur.fetchone()
         if row is None:
-            print("pgvector: not installed — run `python -m copilot.db.init_db`")
+            print("pgvector: not installed, run `python -m copilot.db.init_db`")
             sys.exit(1)
         print("pgvector:", row[0])
 

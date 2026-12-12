@@ -45,7 +45,7 @@ async def lifespan(app: FastAPI):
     else:
         if not _llm_key_present():
             log.warning(
-                "%s is not set (LLM_PROVIDER=%s) — /diagnose will return HTTP 500 until it is. "
+                "%s is not set (LLM_PROVIDER=%s): /diagnose will return HTTP 500 until it is. "
                 "Add it to .env (see .env.example) and restart the API.",
                 PROVIDER_KEY_ENV[provider], provider,
             )

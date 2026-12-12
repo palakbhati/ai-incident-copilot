@@ -406,7 +406,7 @@ def main() -> None:
         conn.commit()
 
     print(
-        f"[seed] done — {len(SERVICES)} services, "
+        f"[seed] done: {len(SERVICES)} services, "
         f"{len(incident_ids)} incidents, {len(runbook_meta)} runbooks, "
         f"links built by category."
     )
