@@ -1,7 +1,11 @@
 # Copyright (c) 2026 Oracle and/or its affiliates.
 # Licensed under the Universal Permissive License v 1.0
 # as shown at https://oss.oracle.com/licenses/upl/.
-"""LangChain agent wiring — ChatOllama + the four retrieval tools.
+# Modified by palak: Mistral API (ChatMistralAI) instead of Ollama.
+# Modified by palak: Google Gemini as a second LLM provider (LLM_PROVIDER).
+"""LangChain agent wiring — ChatMistralAI or ChatGoogleGenerativeAI + the four retrieval tools.
+
+The provider is chosen by LLM_PROVIDER ("gemini" by default, or "mistral").
 
 Public surface:
     diagnose(query: str) -> dict
@@ -16,13 +20,24 @@ from functools import lru_cache
 from typing import Any
 
 from langchain.agents import create_agent
+from langchain.agents.middleware import after_model
+from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_ollama import ChatOllama
+from langchain_core.language_models import BaseChatModel
+from langchain_core.rate_limiters import InMemoryRateLimiter
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_mistralai import ChatMistralAI
 
 from copilot.agent.tools import ALL_TOOLS
 
-DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
-DEFAULT_OLLAMA_MODEL = "llama3.1:8b"
+load_dotenv()
+
+DEFAULT_LLM_PROVIDER = "gemini"
+DEFAULT_MISTRAL_MODEL = "mistral-small-latest"
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+
+# Provider name -> env var holding its API key.
+PROVIDER_KEY_ENV = {"mistral": "MISTRAL_API_KEY", "gemini": "GEMINI_API_KEY"}
 
 SYSTEM_PROMPT = """\
 You are an AI on-call assistant for a software engineering team. The user
@@ -50,13 +65,72 @@ returns no results, say so explicitly — do NOT invent incidents.
 """
 
 
-@lru_cache(maxsize=1)
-def _model() -> ChatOllama:
-    return ChatOllama(
-        model=os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL),
-        base_url=os.environ.get("OLLAMA_BASE_URL", DEFAULT_OLLAMA_URL),
+def llm_provider() -> str:
+    """The selected provider from LLM_PROVIDER, validated."""
+    provider = os.environ.get("LLM_PROVIDER", "").strip().lower() or DEFAULT_LLM_PROVIDER
+    if provider not in PROVIDER_KEY_ENV:
+        raise RuntimeError(
+            f"LLM_PROVIDER must be 'mistral' or 'gemini', got {provider!r}. Fix it in .env."
+        )
+    return provider
+
+
+def _mistral_model() -> ChatMistralAI:
+    api_key = os.environ.get("MISTRAL_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "MISTRAL_API_KEY is not set (LLM_PROVIDER=mistral). Create a key at "
+            "https://console.mistral.ai and put it in .env (see .env.example) or "
+            "export it in your shell."
+        )
+    return ChatMistralAI(
+        api_key=api_key,
+        model=os.environ.get("MISTRAL_MODEL", DEFAULT_MISTRAL_MODEL),
         temperature=0.0,
+        # Retries cover network errors only; a 429 is raised straight away
+        # (the API maps it to an HTTP 429 response).
+        max_retries=3,
+        # Free tier allows 1 request/second. Every LLM call in an agent run goes
+        # through this limiter, and _model() is cached, so it is shared by all requests.
+        rate_limiter=InMemoryRateLimiter(
+            requests_per_second=0.9,
+            check_every_n_seconds=0.1,
+            max_bucket_size=1,
+        ),
     )
+
+
+def _gemini_model() -> ChatGoogleGenerativeAI:
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "GEMINI_API_KEY is not set (LLM_PROVIDER=gemini). Create a key at "
+            "https://aistudio.google.com/apikey and put it in .env (see .env.example) "
+            "or export it in your shell."
+        )
+    return ChatGoogleGenerativeAI(
+        # Passed explicitly so GEMINI_API_KEY wins over any GOOGLE_API_KEY in the env.
+        api_key=api_key,
+        model=os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
+        temperature=0.0,
+        # Total attempts, not extra retries (Google SDK); a 429 is retried once
+        # by the SDK and then raised (the API maps it to an HTTP 429 response).
+        max_retries=2,
+        # ~9 requests/minute keeps an agent run (several LLM calls) inside the
+        # free tier's per-minute limit. Shared by all requests, as _model() is cached.
+        rate_limiter=InMemoryRateLimiter(
+            requests_per_second=0.15,
+            check_every_n_seconds=0.1,
+            max_bucket_size=1,
+        ),
+    )
+
+
+@lru_cache(maxsize=1)
+def _model() -> BaseChatModel:
+    if llm_provider() == "gemini":
+        return _gemini_model()
+    return _mistral_model()
 
 
 @lru_cache(maxsize=1)
@@ -65,7 +139,25 @@ def _agent():
         model=_model(),
         tools=ALL_TOOLS,
         system_prompt=SYSTEM_PROMPT,
+        middleware=[_final_answer_as_text],
     )
+
+
+@after_model
+def _final_answer_as_text(state, runtime) -> dict | None:
+    """Turn a final answer given as content blocks into plain text.
+
+    Gemini 3+ models return AIMessage.content as a list of blocks
+    ([{"type": "text", "text": ...}]), which _flatten() would str() into a raw
+    list. Only the final answer (no tool calls) is rewritten: earlier messages
+    keep their blocks, which carry the signatures Gemini needs on tool-call turns.
+    Mistral returns plain strings, so this is a no-op there.
+    """
+    last = state["messages"][-1]
+    if isinstance(last, AIMessage) and not last.tool_calls and isinstance(last.content, list):
+        # Same id, so the messages reducer replaces the message instead of appending.
+        return {"messages": [last.model_copy(update={"content": str(last.text)})]}
+    return None
 
 
 def _flatten(messages: list[Any]) -> dict:

@@ -9,6 +9,7 @@ Run alongside the API:
 
 Env:
     COPILOT_API_URL  default http://127.0.0.1:8000
+    LLM_PROVIDER     default gemini; with GEMINI_MODEL / MISTRAL_MODEL it sets the caption
 """
 
 from __future__ import annotations
@@ -18,9 +19,18 @@ import os
 
 import requests
 import streamlit as st
+from dotenv import load_dotenv
+
+# Same .env as the API, so the caption shows the model the API actually uses.
+load_dotenv()
 
 API_URL = os.environ.get("COPILOT_API_URL", "http://127.0.0.1:8000")
 DIAGNOSE_TIMEOUT_S = int(os.environ.get("COPILOT_DIAGNOSE_TIMEOUT_S", "180"))
+LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "").strip().lower() or "gemini"
+if LLM_PROVIDER == "mistral":
+    LLM_LABEL = f"{os.environ.get('MISTRAL_MODEL', 'mistral-small-latest')} (Mistral API)"
+else:
+    LLM_LABEL = f"{os.environ.get('GEMINI_MODEL', 'gemini-4-hydrogen')} (Gemini API)"
 
 CANONICAL_QUERY = (
     "payment-service p99 latency spiked to 8s, started 14:32 UTC, only us-east"
@@ -32,7 +42,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 st.title("AI Incident Copilot")
-st.caption("Oracle AI Database 26ai · LangChain · Llama 3.1 (Ollama)")
+st.caption(f"PostgreSQL + pgvector · LangChain · {LLM_LABEL}")
 
 # API status — inline so it's always visible without expanding a sidebar.
 try:
@@ -73,10 +83,30 @@ if go:
                 json={"query": query.strip()},
                 timeout=DIAGNOSE_TIMEOUT_S,
             )
-            resp.raise_for_status()
-            result = resp.json()
+        except requests.ConnectionError:
+            st.error(f"API is not running on {API_URL}")
+            st.stop()
         except Exception as e:  # noqa: BLE001
             st.error(f"/diagnose failed: {e}")
+            st.stop()
+
+        if resp.status_code >= 400:
+            # FastAPI errors carry {"detail": ...}; fall back to the raw body.
+            try:
+                detail = resp.json().get("detail") or resp.text
+            except (ValueError, AttributeError):
+                detail = resp.text or resp.reason
+            msg = f"/diagnose failed (HTTP {resp.status_code}): {detail}"
+            retry_after = resp.headers.get("Retry-After")
+            if retry_after:
+                msg += f" Retry after {retry_after} s."
+            st.error(msg)
+            st.stop()
+
+        try:
+            result = resp.json()
+        except ValueError as e:
+            st.error(f"/diagnose failed: response is not JSON ({e})")
             st.stop()
 
     # --- Final answer (the main demo asset) ---
