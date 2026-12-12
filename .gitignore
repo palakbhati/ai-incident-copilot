@@ -46,3 +46,4 @@ Brief - Rahul Wagh - Oracle - *.pdf
 
 # ── Personal Keynote source for video diagrams ──
 img/keynote-reference/
+venv/
