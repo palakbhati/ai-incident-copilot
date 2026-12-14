@@ -2,6 +2,7 @@
 # Licensed under the Universal Permissive License v 1.0
 # as shown at https://oss.oracle.com/licenses/upl/.
 # Modified by palak: PostgreSQL + pgvector service container, init_db, seed, ruff and pytest.
+# Modified by palak: fastembed instead of sentence-transformers, no PyTorch install.
 
 name: ai-incident-copilot tests
 
@@ -45,6 +46,8 @@ jobs:
     env:
       DATABASE_URL: postgresql://copilot:copilot@localhost:5433/copilot
       PYTHONPATH: src
+      # Where fastembed keeps the downloaded MiniLM model; cached between runs.
+      FASTEMBED_CACHE_PATH: /home/runner/.cache/fastembed
       # No LLM API key is configured in CI. Tests that need one must be marked
       # requires_llm; they are deselected below.
 
@@ -60,16 +63,16 @@ jobs:
       - name: Cache embedding model
         uses: actions/cache@v4
         with:
-          path: ~/.cache/huggingface
-          key: hf-all-MiniLM-L6-v2
+          path: ${{ env.FASTEMBED_CACHE_PATH }}
+          key: fastembed-all-MiniLM-L6-v2
 
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          # CPU build of PyTorch first, so sentence-transformers does not pull the CUDA build.
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
           pip install pytest ruff==0.17.7
+          # The embedder runs on ONNX Runtime (fastembed); fail if anything pulled in PyTorch.
+          if pip show torch >/dev/null 2>&1; then echo "torch must not be installed" >&2; exit 1; fi
 
       - name: Ruff
         # Classic rule set: syntax errors, undefined names, unused imports and variables.

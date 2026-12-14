@@ -4,7 +4,7 @@ A step-by-step setup guide, from an empty machine to a working UI. Each step end
 check, so if something breaks you know which layer to look at.
 
 The stack: **PostgreSQL 17 + pgvector** in Docker for storage and vector search,
-**MiniLM** (sentence-transformers) for local embeddings, a **LangChain** agent, and a hosted
+**MiniLM** (run with fastembed on ONNX Runtime, no PyTorch) for local embeddings, a **LangChain** agent, and a hosted
 LLM: the **Gemini API** by default or the **Mistral API**, chosen with `LLM_PROVIDER`.
 **FastAPI** serves the agent and **Streamlit** is the UI.
 
@@ -18,7 +18,7 @@ For an overview of the project, see [README.md](README.md).
 | ---- | --------------- |
 | Docker | Docker Engine or Docker Desktop with Compose v2 (`docker compose version`) |
 | Python | 3.10 or newer (`python3 --version`) |
-| Disk | About 3 GB: the PyTorch wheels for the embedding model are the largest part, the pgvector image is a few hundred MB |
+| Disk | About 1.5 GB: roughly 1 GB of Python packages (no PyTorch), the 486 MB pgvector image and the 87 MB embedding model |
 | LLM API key | A [Gemini API key](https://aistudio.google.com/apikey) (default provider), or a [Mistral API key](https://console.mistral.ai) if you use `LLM_PROVIDER=mistral` |
 | Network | Needed to pull the image, install packages, download the MiniLM model once, and for every LLM call |
 
@@ -47,13 +47,6 @@ source .venv/bin/activate          # Windows PowerShell: .venv\Scripts\Activate.
 pip install --upgrade pip
 ```
 
-Optional, saves a few GB on machines without an NVIDIA GPU: install the CPU build of PyTorch
-before the rest.
-
-```bash
-pip install torch --index-url https://download.pytorch.org/whl/cpu
-```
-
 Then install the project dependencies:
 
 ```bash
@@ -61,12 +54,14 @@ pip install -r requirements.txt
 ```
 
 This installs psycopg 3, psycopg-pool, pgvector, numpy, LangChain with the Gemini and Mistral
-integrations, sentence-transformers, FastAPI, Uvicorn and Streamlit.
+integrations, fastembed (with ONNX Runtime), FastAPI, Uvicorn and Streamlit. Nothing in
+`requirements.txt` installs PyTorch, and no GPU is needed.
 
 **Check:**
 
 ```bash
-python -c "import psycopg, pgvector, langchain_google_genai, langchain_mistralai, sentence_transformers; print('ok')"
+python -c "import psycopg, pgvector, langchain_google_genai, langchain_mistralai, fastembed; print('ok')"
+pip show torch            # should print "WARNING: Package(s) not found: torch"
 ```
 
 ---
@@ -137,7 +132,7 @@ GEMINI_MODEL=gemini-4-hydrogen
 MISTRAL_API_KEY=
 MISTRAL_MODEL=mistral-small-latest
 
-# Embedding model (sentence-transformers)
+# Embedding model (runs locally with fastembed / ONNX Runtime; must be 384-dim)
 EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
 EMBEDDING_DIM=384
 ```
@@ -211,8 +206,15 @@ PYTHONPATH=src python -m copilot.db.seed
 [seed] done: 20 services, 50 incidents, 15 runbooks, links built by category.
 ```
 
-The first run downloads the MiniLM model (about 90 MB) into the Hugging Face cache.
-After that, seeding takes around 10 seconds on a laptop CPU.
+The first run downloads the MiniLM ONNX model (87 MB) into fastembed's cache:
+`/tmp/fastembed_cache`, or the folder in `FASTEMBED_CACHE_PATH` if you set it. `/tmp` is
+usually cleared on reboot, so to keep the model between reboots set, for example,
+`export FASTEMBED_CACHE_PATH=~/.cache/fastembed`. After the download, seeding takes about
+4 seconds on a laptop CPU.
+
+The embeddings come from fastembed (ONNX Runtime) and are L2-normalized. They match the
+vectors sentence-transformers produces for the same model (cosine similarity 1.000000 on all
+seed texts), so a database seeded with the older setup does not need re-seeding.
 
 It is idempotent: it runs `TRUNCATE ... RESTART IDENTITY CASCADE` first, so ids start at 1
 on every run and the data is the same each time (fixed random seed).
@@ -504,7 +506,8 @@ pull requests that touch the app or the workflow:
 
 1. Starts a `pgvector/pgvector:pg17` service container (same credentials and port 5433 as
    `docker-compose.yml`) and waits for its healthcheck.
-2. Installs the CPU build of PyTorch, `requirements.txt`, pytest and ruff.
+2. Installs `requirements.txt`, pytest and ruff, and fails the job if PyTorch got installed.
+   The fastembed model is cached between runs (`FASTEMBED_CACHE_PATH`).
 3. Runs `ruff check --select E4,E7,E9,F src tests`: the classic rule set (syntax errors,
    undefined names, unused imports and variables).
 4. Runs `init_db` and the seeder against the service container.

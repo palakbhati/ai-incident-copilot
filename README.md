@@ -118,8 +118,8 @@ cited every fact it used. Wording and tool order can differ between runs and mod
   |    get_runbooks_for_incident                    |
   |    get_service_owner                            |
   |                                                 |
-  |  query embedding: MiniLM (sentence-transformers,|
-  |  runs locally, 384 dims)                        |
+  |  query embedding: MiniLM via fastembed          |
+  |  (ONNX Runtime, runs locally, 384 dims)         |
   +-------------------------------------------------+
         |  SQL (psycopg 3 pool)
         v
@@ -148,7 +148,7 @@ runbooks) is sent to that provider.
 | Orchestrator | **LangChain** 1.x (`create_agent`)      | Agent loop, tool routing, prompt composition                         |
 | LLM          | **Gemini API** (`gemini-4-hydrogen`)    | Default provider, via `langchain-google-genai`                       |
 | LLM (option) | **Mistral API** (`mistral-small-latest`)| Alternative provider, via `langchain-mistralai`                      |
-| Embeddings   | **sentence-transformers**               | `all-MiniLM-L6-v2`, 384 dims, computed locally on CPU                |
+| Embeddings   | **fastembed** (ONNX Runtime)            | `all-MiniLM-L6-v2`, 384 dims, computed locally on CPU, no PyTorch    |
 | API          | **FastAPI** + **Uvicorn**               | `POST /diagnose`, `GET /healthz`                                     |
 | UI           | **Streamlit**                           | Browser surface for the demo                                         |
 
@@ -156,8 +156,9 @@ runbooks) is sent to that provider.
 
 ## Quick Start
 
-> Prereqs: Docker with Compose v2, Python 3.10+, about 3 GB free disk (PyTorch for the
-> embedding model is the largest part), and an API key for the LLM provider you use:
+> Prereqs: Docker with Compose v2, Python 3.10+, about 1.5 GB free disk (about 1 GB of
+> Python packages, the 486 MB pgvector image and the 87 MB embedding model; no PyTorch),
+> and an API key for the LLM provider you use:
 > a [Gemini API key](https://aistudio.google.com/apikey) (default) or a
 > [Mistral API key](https://console.mistral.ai).
 
@@ -187,8 +188,8 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-On a machine without a GPU you can save a few GB by installing the CPU build of PyTorch first:
-`pip install torch --index-url https://download.pytorch.org/whl/cpu`.
+Embeddings run on ONNX Runtime through fastembed, so nothing in `requirements.txt` installs
+PyTorch and no GPU is needed.
 
 ### 3. Configure
 
@@ -218,8 +219,10 @@ PYTHONPATH=src python -m copilot.db.seed
 
 Embeds and inserts **50 incidents, 15 runbooks, 20 services and 107 incident-runbook links**,
 ending with `[seed] done: 20 services, 50 incidents, 15 runbooks, links built by category.`
-The first run downloads the MiniLM model (about 90 MB). Re-running is safe: it truncates
-the tables and starts again from id 1.
+The first run downloads the MiniLM ONNX model (87 MB) into fastembed's cache, which is
+`/tmp/fastembed_cache` unless `FASTEMBED_CACHE_PATH` is set. `/tmp` is usually cleared on
+reboot, so set `FASTEMBED_CACHE_PATH` (for example to `~/.cache/fastembed`) to keep the model.
+Re-running is safe: it truncates the tables and starts again from id 1.
 
 ### 6. Run it
 
@@ -348,7 +351,7 @@ apps/ai-incident-copilot/
 |   |   |-- connection.py       psycopg 3 pool, pgvector types registered per connection
 |   |   `-- seed.py             50 incidents + 15 runbooks + 20 services
 |   |-- rag/
-|   |   `-- embedder.py         sentence-transformers wrapper (MiniLM, 384 dims)
+|   |   `-- embedder.py         fastembed wrapper (MiniLM, 384 dims, L2-normalized)
 |   |-- agent/
 |   |   |-- tools.py            4 @tool functions, each with a plain _impl for tests
 |   |   `-- copilot.py          provider selection (Gemini / Mistral), create_agent, system prompt
@@ -395,7 +398,7 @@ All configuration is environment-driven. Copy `.env.example` to `.env` in
 | `GEMINI_MODEL`     | `gemini-4-hydrogen`                                       | Any Gemini model your key can use.                                                                      |
 | `MISTRAL_API_KEY`  | (empty)                                                   | Required when `LLM_PROVIDER=mistral`. Get one at <https://console.mistral.ai>.                          |
 | `MISTRAL_MODEL`    | `mistral-small-latest`                                    | Any Mistral chat model with tool calling.                                                               |
-| `EMBEDDING_MODEL`  | `sentence-transformers/all-MiniLM-L6-v2`                  | Must produce 384-dim vectors to match the `vector(384)` columns. Re-seed after changing it.            |
+| `EMBEDDING_MODEL`  | `sentence-transformers/all-MiniLM-L6-v2`                  | A model name fastembed supports. Must produce 384-dim vectors to match the `vector(384)` columns (the embedder raises an error otherwise). Re-seed after changing it. |
 | `EMBEDDING_DIM`    | `384`                                                     | Informational only: no code reads it. The dimension is fixed by `schema.sql`.                          |
 
 Only the selected provider's key is needed. The app passes `GEMINI_API_KEY` to the Gemini
@@ -407,6 +410,7 @@ Optional variables that are not in `.env.example`:
 | ----------------------------- | ------------------------ | ------------------------------------------------------------ |
 | `COPILOT_API_URL`             | `http://127.0.0.1:8000`  | Streamlit UI and `prewarm.sh`: where the FastAPI backend is  |
 | `COPILOT_DIAGNOSE_TIMEOUT_S`  | `180`                    | Streamlit UI: HTTP timeout for `/diagnose`                   |
+| `FASTEMBED_CACHE_PATH`        | `/tmp/fastembed_cache`   | fastembed: where the embedding model is downloaded and kept  |
 | `MAX_WAIT_S`                  | `120`                    | `setup_db.sh`: how long to wait for PostgreSQL               |
 | `PYTHON`                      | `python`                 | `setup_db.sh`: interpreter used to run `init_db`             |
 

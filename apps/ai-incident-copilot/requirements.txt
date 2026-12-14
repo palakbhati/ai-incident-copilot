@@ -13,8 +13,8 @@ langchain-core>=0.3.0
 langchain-mistralai>=0.2.0
 langchain-google-genai>=4.0.0
 
-# Local embedding model — MiniLM, 384-dim
-sentence-transformers>=3.0.0
+# Local embedding model: MiniLM, 384-dim, ONNX Runtime via fastembed (no PyTorch)
+fastembed>=0.5.0
 
 # API + UI
 fastapi>=0.115.0
