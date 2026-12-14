@@ -1,7 +1,8 @@
 # Copyright (c) 2026 Oracle and/or its affiliates.
 # Licensed under the Universal Permissive License v 1.0
 # as shown at https://oss.oracle.com/licenses/upl/.
-# Modified by palak: settings from st.secrets or env, X-API-Key header, 30 s healthz timeout.
+# Modified by palak: settings from st.secrets or env, X-API-Key header, 30 s health check timeout.
+# Modified by palak: health check on /health (Cloud Run reserves /healthz).
 """Streamlit UI — the surface that gets recorded in the demo.
 
 Run alongside the API:
@@ -44,7 +45,7 @@ def _setting(name: str, default: str = "") -> str:
 API_URL = _setting("COPILOT_API_URL", "http://127.0.0.1:8000").rstrip("/")
 API_KEY = _setting("COPILOT_API_KEY").strip()
 # Cloud Run scales to zero; the first request after idle waits for a cold start.
-HEALTHZ_TIMEOUT_S = 30
+HEALTH_TIMEOUT_S = 30
 DIAGNOSE_TIMEOUT_S = int(_setting("COPILOT_DIAGNOSE_TIMEOUT_S", "180"))
 LLM_PROVIDER = _setting("LLM_PROVIDER").strip().lower() or "gemini"
 if LLM_PROVIDER == "mistral":
@@ -66,8 +67,8 @@ st.caption(f"PostgreSQL + pgvector · LangChain · {LLM_LABEL}")
 
 # API status — inline so it's always visible without expanding a sidebar.
 try:
-    _h = requests.get(f"{API_URL}/healthz", timeout=HEALTHZ_TIMEOUT_S).json()
-    st.caption(f":green[●] API `{API_URL}` — healthz: {_h.get('status', 'unknown')}")
+    _h = requests.get(f"{API_URL}/health", timeout=HEALTH_TIMEOUT_S).json()
+    st.caption(f":green[●] API `{API_URL}` — health: {_h.get('status', 'unknown')}")
 except Exception as e:  # noqa: BLE001
     st.caption(f":red[●] API `{API_URL}` — unreachable: {e}")
 

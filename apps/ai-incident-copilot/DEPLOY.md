@@ -10,7 +10,11 @@ Three hosted pieces:
 
 The UI calls the API over HTTPS. The API is public on Cloud Run, so `POST /diagnose` is
 protected by a shared secret: the API reads it from `API_SHARED_SECRET`, and the UI sends it
-as the `X-API-Key` header from `COPILOT_API_KEY`. `GET /healthz` stays open.
+as the `X-API-Key` header from `COPILOT_API_KEY`. `GET /health` stays open.
+
+Use `/health`, not `/healthz`, on Cloud Run: Cloud Run reserves paths ending in `z`, so
+`/healthz` returns Google's own 404 page there and never reaches the app. `/healthz` still
+works locally and in `docker run`.
 
 Every command below runs from `apps/ai-incident-copilot/` unless it says otherwise.
 
@@ -183,7 +187,7 @@ Notes:
 ```bash
 export API_URL=$(gcloud run services describe copilot-api --region "$REGION" --format='value(status.url)')
 
-curl -sS "$API_URL/healthz"
+curl -sS "$API_URL/health"
 # {"status":"ok","llm_key":true}
 
 # Without the key: expect HTTP 401
@@ -261,5 +265,5 @@ docker run --rm --network host \
     -e DATABASE_URL=postgresql://copilot:copilot@localhost:5433/copilot \
     -e LLM_PROVIDER=gemini -e GEMINI_API_KEY \
     ai-incident-copilot-api:local
-curl -sS http://localhost:8080/healthz
+curl -sS http://localhost:8080/health
 ```

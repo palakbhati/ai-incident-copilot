@@ -34,6 +34,14 @@ def test_right_key_passes(client, monkeypatch):
     assert r.status_code == 200
 
 
-def test_healthz_stays_open(client, monkeypatch):
+@pytest.mark.parametrize("path", ["/health", "/healthz"])
+def test_health_stays_open(client, monkeypatch, path):
     monkeypatch.setenv("API_SHARED_SECRET", "s3cret")
-    assert client.get("/healthz").status_code == 200
+    assert client.get(path).status_code == 200
+
+
+def test_health_and_healthz_match(client, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    r1, r2 = client.get("/health"), client.get("/healthz")
+    assert r1.json() == r2.json() == {"status": "ok", "llm_key": True}

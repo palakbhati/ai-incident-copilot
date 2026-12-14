@@ -109,7 +109,7 @@ cited every fact it used. Wording and tool order can differ between runs and mod
         v
   +---------------------------------+
   |  FastAPI  /diagnose    :8000    |
-  |           /healthz              |
+  |           /health(z)            |
   +---------------------------------+
         |  invoke
         v
@@ -153,7 +153,7 @@ runbooks) is sent to that provider.
 | LLM          | **Gemini API** (`gemini-4-hydrogen`)    | Default provider, via `langchain-google-genai`                       |
 | LLM (option) | **Mistral API** (`mistral-small-latest`)| Alternative provider, via `langchain-mistralai`                      |
 | Embeddings   | **fastembed** (ONNX Runtime)            | `all-MiniLM-L6-v2`, 384 dims, computed locally on CPU, no PyTorch    |
-| API          | **FastAPI** + **Uvicorn**               | `POST /diagnose`, `GET /healthz`                                     |
+| API          | **FastAPI** + **Uvicorn**               | `POST /diagnose`, `GET /health` (alias `GET /healthz`)              |
 | UI           | **Streamlit**                           | Browser surface for the demo                                         |
 
 ---
@@ -359,7 +359,7 @@ apps/ai-incident-copilot/
 |   |-- agent/
 |   |   |-- tools.py            4 @tool functions, each with a plain _impl for tests
 |   |   `-- copilot.py          provider selection (Gemini / Mistral), create_agent, system prompt
-|   |-- api/main.py             FastAPI: /diagnose, /healthz, LLM error mapping
+|   |-- api/main.py             FastAPI: /diagnose, /health, /healthz, LLM error mapping
 |   `-- ui/app.py               Streamlit UI
 |
 `-- tests/
@@ -434,7 +434,8 @@ and the rate limits described in [How It Works](#how-it-works).
 
 | Endpoint          | Response                                                                                                  |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
-| `GET /healthz`    | `{"status": "ok", "llm_key": true}`. `llm_key` is `false` if the selected provider's key is missing.      |
+| `GET /health`     | `{"status": "ok", "llm_key": true}`. `llm_key` is `false` if the selected provider's key is missing.      |
+| `GET /healthz`    | Same as `/health`. For local use only: Cloud Run reserves paths ending in `z` and returns its own 404 for them. |
 | `POST /diagnose`  | Body `{"query": "..."}`. Needs header `X-API-Key` if `API_SHARED_SECRET` is set. Returns `{"answer": ..., "tool_calls": [...], "tool_results": [...]}`.           |
 
 Errors from `/diagnose` come back as JSON with a `detail` message, which the UI shows as is:
@@ -535,7 +536,7 @@ The UI caption shows the model name it read from `.env`.
 <summary><b>Empty or missing .env</b></summary>
 
 Symptoms:
-- `/healthz` returns `"llm_key": false`, and uvicorn prints this at startup:
+- `/health` returns `"llm_key": false`, and uvicorn prints this at startup:
   `WARNING:  GEMINI_API_KEY is not set (LLM_PROVIDER=gemini): /diagnose will return HTTP 500 until it is. Add it to .env (see .env.example) and restart the API.`
 - `/diagnose` returns HTTP 500.
 - The seeder or `init_db` fails with `KeyError: 'DATABASE_URL'`.
@@ -571,6 +572,7 @@ signatures are unchanged.
 | **Client-side rate limiters, retries and error mapping (429 / 502) in the API.** | Free tiers allow only a few requests per second or minute; users get a clear message and `Retry-After` instead of a stack trace. |
 | **Final answers from Gemini converted to plain text in the agent.** | Gemini 3+ models return content as blocks, which would otherwise show up as a raw list in the answer. |
 | **`/healthz` reports `llm_key`; the API warns at startup if the selected provider's key is missing.** | A missing key is visible before the first request fails. |
+| **`GET /health` added with the same response as `/healthz`; the UI checks `/health`.** | Cloud Run reserves paths ending in `z`, so `/healthz` gets Google's 404 there. |
 | **Streamlit UI shows the API's error message and the active model; it says when the API is not running.** | Errors are readable, and the caption no longer names the old stack. |
 | **Removed `rag/vectorstore.py` and the `oracledb` / `langchain-oracledb` / `langchain-ollama` dependencies.** | Nothing imported the vector-store wrapper, and the Oracle and Ollama packages are no longer used. |
 | **`prewarm.sh` reduced to the API warm-up call.** | The Oracle container and Ollama steps no longer apply. |

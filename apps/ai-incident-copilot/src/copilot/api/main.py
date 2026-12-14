@@ -4,6 +4,7 @@
 # Modified by palak: Mistral API errors mapped to HTTP 429 / 502.
 # Modified by palak: Gemini API errors mapped to HTTP 429 / 502; key check per LLM_PROVIDER.
 # Modified by palak: optional shared-secret check on /diagnose (API_SHARED_SECRET, X-API-Key).
+# Modified by palak: GET /health alias, since Cloud Run reserves paths ending in "z".
 """FastAPI surface for the Incident Copilot."""
 
 from __future__ import annotations
@@ -72,6 +73,9 @@ class DiagnoseRequest(BaseModel):
     query: str
 
 
+# /health for Cloud Run, which reserves paths ending in "z" (its frontend answers /healthz
+# with its own 404). /healthz stays for local use.
+@app.get("/health")
 @app.get("/healthz")
 def healthz() -> dict:
     return {"status": "ok", "llm_key": _llm_key_present()}

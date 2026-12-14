@@ -438,7 +438,7 @@ Top to bottom, with no sidebar:
 
 - A caption with the stack and the active model, for example
   `PostgreSQL + pgvector · LangChain · gemini-4-hydrogen (Gemini API)`.
-- A live `/healthz` indicator (green when the API is reachable).
+- A live `/health` indicator (green when the API is reachable).
 - Three sample-query buttons: canonical (payment / us-east), auth (JWKS rotation, eu-west),
   ownership (checkout-service). They fill the text box.
 - The query box and the **Diagnose** button.
