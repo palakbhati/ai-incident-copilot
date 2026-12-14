@@ -3,6 +3,7 @@
 # as shown at https://oss.oracle.com/licenses/upl/.
 # Modified by palak: Mistral API errors mapped to HTTP 429 / 502.
 # Modified by palak: Gemini API errors mapped to HTTP 429 / 502; key check per LLM_PROVIDER.
+# Modified by palak: optional shared-secret check on /diagnose (API_SHARED_SECRET, X-API-Key).
 """FastAPI surface for the Incident Copilot."""
 
 from __future__ import annotations
@@ -10,11 +11,12 @@ from __future__ import annotations
 import logging
 import math
 import os
+import secrets
 from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from google.genai import errors as genai_errors
 from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError, GoogleRateLimitError
 from pydantic import BaseModel
@@ -49,10 +51,21 @@ async def lifespan(app: FastAPI):
                 "Add it to .env (see .env.example) and restart the API.",
                 PROVIDER_KEY_ENV[provider], provider,
             )
+    if not os.environ.get("API_SHARED_SECRET", "").strip():
+        log.info("API_SHARED_SECRET is not set: /diagnose accepts requests without X-API-Key.")
     yield
 
 
 app = FastAPI(title="AI Incident Copilot", version="0.1.0", lifespan=lifespan)
+
+
+def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+    """401 unless X-API-Key matches API_SHARED_SECRET. No check when the secret is unset."""
+    expected = os.environ.get("API_SHARED_SECRET", "").strip()
+    if not expected:
+        return
+    if x_api_key is None or not secrets.compare_digest(x_api_key.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key header.")
 
 
 class DiagnoseRequest(BaseModel):
@@ -108,7 +121,7 @@ def _gemini_retry_after(api_err: genai_errors.APIError | None) -> str | None:
     return None
 
 
-@app.post("/diagnose")
+@app.post("/diagnose", dependencies=[Depends(require_api_key)])
 def diagnose(req: DiagnoseRequest) -> dict:
     try:
         return run_agent(req.query)

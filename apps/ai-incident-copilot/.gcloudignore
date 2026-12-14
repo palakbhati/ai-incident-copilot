@@ -1,0 +1,14 @@
+# Files `gcloud run deploy --source .` does not upload to Cloud Build.
+# Without this file gcloud would upload .env (this folder has no .gitignore).
+.gcloudignore
+venv/
+.venv/
+.env
+.env.*
+.git/
+tests/
+img/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/

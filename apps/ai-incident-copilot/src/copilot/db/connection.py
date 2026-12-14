@@ -2,6 +2,7 @@
 # Licensed under the Universal Permissive License v 1.0
 # as shown at https://oss.oracle.com/licenses/upl/.
 # Modified by palak: PostgreSQL + pgvector instead of Oracle 26ai.
+# Modified by palak: pool checks connections on checkout (Neon closes idle ones).
 """PostgreSQL connection helpers — psycopg 3 pool with pgvector types registered."""
 
 from __future__ import annotations
@@ -34,6 +35,9 @@ def get_pool() -> ConnectionPool:
         min_size=1,
         max_size=4,
         configure=_configure,
+        # Test each connection before handing it out: Neon suspends idle computes and
+        # closes their connections, which would otherwise surface as a failed request.
+        check=ConnectionPool.check_connection,
         open=True,
     )
 

@@ -404,9 +404,10 @@ def main() -> None:
             runbook_meta = _insert_runbooks(cur, runbook_embeddings)
             _link_incidents_to_runbooks(cur, incident_ids, incidents, runbook_meta)
         conn.commit()
+        target = f"{conn.info.host}/{conn.info.dbname}"
 
     print(
-        f"[seed] done: {len(SERVICES)} services, "
+        f"[seed] done ({target}): {len(SERVICES)} services, "
         f"{len(incident_ids)} incidents, {len(runbook_meta)} runbooks, "
         f"links built by category."
     )

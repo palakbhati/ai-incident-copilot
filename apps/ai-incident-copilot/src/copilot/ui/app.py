@@ -1,14 +1,16 @@
 # Copyright (c) 2026 Oracle and/or its affiliates.
 # Licensed under the Universal Permissive License v 1.0
 # as shown at https://oss.oracle.com/licenses/upl/.
+# Modified by palak: settings from st.secrets or env, X-API-Key header, 30 s healthz timeout.
 """Streamlit UI — the surface that gets recorded in the demo.
 
 Run alongside the API:
     Terminal 1:  PYTHONPATH=src .venv/bin/uvicorn copilot.api.main:app --port 8000
     Terminal 2:  PYTHONPATH=src .venv/bin/streamlit run src/copilot/ui/app.py --server.port 8501
 
-Env:
+Settings, read from st.secrets (Streamlit Community Cloud) if set there, else the env:
     COPILOT_API_URL  default http://127.0.0.1:8000
+    COPILOT_API_KEY  sent as X-API-Key on /diagnose; must match the API's API_SHARED_SECRET
     LLM_PROVIDER     default gemini; with GEMINI_MODEL / MISTRAL_MODEL it sets the caption
 """
 
@@ -19,18 +21,36 @@ import os
 
 import requests
 import streamlit as st
-from dotenv import load_dotenv
 
-# Same .env as the API, so the caption shows the model the API actually uses.
-load_dotenv()
-
-API_URL = os.environ.get("COPILOT_API_URL", "http://127.0.0.1:8000")
-DIAGNOSE_TIMEOUT_S = int(os.environ.get("COPILOT_DIAGNOSE_TIMEOUT_S", "180"))
-LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "").strip().lower() or "gemini"
-if LLM_PROVIDER == "mistral":
-    LLM_LABEL = f"{os.environ.get('MISTRAL_MODEL', 'mistral-small-latest')} (Mistral API)"
+try:
+    from dotenv import load_dotenv
+except ImportError:  # not in ui/requirements.txt: Streamlit Community Cloud uses st.secrets
+    pass
 else:
-    LLM_LABEL = f"{os.environ.get('GEMINI_MODEL', 'gemini-4-hydrogen')} (Gemini API)"
+    # Same .env as the API, so the caption shows the model the API actually uses.
+    load_dotenv()
+
+
+def _setting(name: str, default: str = "") -> str:
+    """st.secrets[name] if a secrets file sets it, else the environment variable."""
+    try:
+        if name in st.secrets:
+            return str(st.secrets[name])
+    except FileNotFoundError:  # no secrets.toml at all (StreamlitSecretNotFoundError)
+        pass
+    return os.environ.get(name, default)
+
+
+API_URL = _setting("COPILOT_API_URL", "http://127.0.0.1:8000").rstrip("/")
+API_KEY = _setting("COPILOT_API_KEY").strip()
+# Cloud Run scales to zero; the first request after idle waits for a cold start.
+HEALTHZ_TIMEOUT_S = 30
+DIAGNOSE_TIMEOUT_S = int(_setting("COPILOT_DIAGNOSE_TIMEOUT_S", "180"))
+LLM_PROVIDER = _setting("LLM_PROVIDER").strip().lower() or "gemini"
+if LLM_PROVIDER == "mistral":
+    LLM_LABEL = f"{_setting('MISTRAL_MODEL', 'mistral-small-latest')} (Mistral API)"
+else:
+    LLM_LABEL = f"{_setting('GEMINI_MODEL', 'gemini-4-hydrogen')} (Gemini API)"
 
 CANONICAL_QUERY = (
     "payment-service p99 latency spiked to 8s, started 14:32 UTC, only us-east"
@@ -46,7 +66,7 @@ st.caption(f"PostgreSQL + pgvector · LangChain · {LLM_LABEL}")
 
 # API status — inline so it's always visible without expanding a sidebar.
 try:
-    _h = requests.get(f"{API_URL}/healthz", timeout=2).json()
+    _h = requests.get(f"{API_URL}/healthz", timeout=HEALTHZ_TIMEOUT_S).json()
     st.caption(f":green[●] API `{API_URL}` — healthz: {_h.get('status', 'unknown')}")
 except Exception as e:  # noqa: BLE001
     st.caption(f":red[●] API `{API_URL}` — unreachable: {e}")
@@ -81,6 +101,7 @@ if go:
             resp = requests.post(
                 f"{API_URL}/diagnose",
                 json={"query": query.strip()},
+                headers={"X-API-Key": API_KEY} if API_KEY else None,
                 timeout=DIAGNOSE_TIMEOUT_S,
             )
         except requests.ConnectionError:

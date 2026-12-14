@@ -414,9 +414,15 @@ Optional variables that are not in `.env.example`:
 | ----------------------------- | ------------------------ | ------------------------------------------------------------ |
 | `COPILOT_API_URL`             | `http://127.0.0.1:8000`  | Streamlit UI and `prewarm.sh`: where the FastAPI backend is  |
 | `COPILOT_DIAGNOSE_TIMEOUT_S`  | `180`                    | Streamlit UI: HTTP timeout for `/diagnose`                   |
+| `API_SHARED_SECRET`           | (unset)                  | API: when set, `POST /diagnose` needs header `X-API-Key` with this value |
+| `COPILOT_API_KEY`             | (unset)                  | Streamlit UI: sent as `X-API-Key`; set it to `API_SHARED_SECRET` |
 | `FASTEMBED_CACHE_PATH`        | `/tmp/fastembed_cache`   | fastembed: where the embedding model is downloaded and kept  |
 | `MAX_WAIT_S`                  | `120`                    | `setup_db.sh`: how long to wait for PostgreSQL               |
 | `PYTHON`                      | `python`                 | `setup_db.sh`: interpreter used to run `init_db`             |
+
+The UI reads its settings from `st.secrets` first (Streamlit Community Cloud), then the
+environment. For deploying to Neon, Cloud Run and Streamlit Community Cloud, see
+[DEPLOY.md](DEPLOY.md).
 
 Model settings that are fixed in `src/copilot/agent/copilot.py`: temperature 0 for both
 providers, `max_retries` 2 for Gemini (total attempts) and 3 for Mistral (network errors only),
@@ -429,12 +435,13 @@ and the rate limits described in [How It Works](#how-it-works).
 | Endpoint          | Response                                                                                                  |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
 | `GET /healthz`    | `{"status": "ok", "llm_key": true}`. `llm_key` is `false` if the selected provider's key is missing.      |
-| `POST /diagnose`  | Body `{"query": "..."}`. Returns `{"answer": ..., "tool_calls": [...], "tool_results": [...]}`.           |
+| `POST /diagnose`  | Body `{"query": "..."}`. Needs header `X-API-Key` if `API_SHARED_SECRET` is set. Returns `{"answer": ..., "tool_calls": [...], "tool_results": [...]}`.           |
 
 Errors from `/diagnose` come back as JSON with a `detail` message, which the UI shows as is:
 
 | Status | When                                                                                                         |
 | ------ | ------------------------------------------------------------------------------------------------------------ |
+| 401    | `API_SHARED_SECRET` is set and the `X-API-Key` header is missing or wrong.                                   |
 | 429    | The LLM provider rate-limited the request (HTTP 429, or `RESOURCE_EXHAUSTED` from Gemini). `Retry-After` is set when the provider gives one. |
 | 502    | Any other error from the LLM API (bad key, unknown model, provider outage) or the API could not be reached. The message names the provider. |
 | 500    | Everything else, including a missing API key or an invalid `LLM_PROVIDER`. Check the API logs.               |
