@@ -2,6 +2,7 @@
 # Licensed under the Universal Permissive License v 1.0
 # as shown at https://oss.oracle.com/licenses/upl/.
 # Modified by palak: PostgreSQL + pgvector instead of Oracle 26ai.
+# Modified by palak: rows come back as dicts (dict_row in connection.py).
 """The four LangChain tools the Incident Copilot agent calls.
 
 Each tool is also exposed as a plain Python function (with `_impl` suffix)
@@ -57,8 +58,7 @@ def _find_similar_incidents_impl(query: str, top_k: int = 5) -> list[dict]:
             """,
             {"v": qv, "k": top_k},
         )
-        cols = [c[0].lower() for c in cur.description]
-        return [dict(zip(cols, row, strict=True)) for row in cur.fetchall()]
+        return cur.fetchall()
 
 
 @tool
@@ -120,8 +120,7 @@ def _find_similar_incidents_filtered_impl(
     """
     with connection() as conn, conn.cursor() as cur:
         cur.execute(sql, params)
-        cols = [c[0].lower() for c in cur.description]
-        return [dict(zip(cols, row, strict=True)) for row in cur.fetchall()]
+        return cur.fetchall()
 
 
 @tool
@@ -169,8 +168,7 @@ def _get_runbooks_for_incident_impl(incident_id: int) -> list[dict]:
             """,
             {"iid": incident_id},
         )
-        cols = [c[0].lower() for c in cur.description]
-        return [dict(zip(cols, row, strict=True)) for row in cur.fetchall()]
+        return cur.fetchall()
 
 
 @tool
@@ -204,11 +202,7 @@ def _get_service_owner_impl(service_name: str) -> dict | None:
             """,
             {"svc": service_name},
         )
-        row = cur.fetchone()
-        if row is None:
-            return None
-        cols = [c[0].lower() for c in cur.description]
-        return dict(zip(cols, row, strict=True))
+        return cur.fetchone()
 
 
 @tool

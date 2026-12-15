@@ -343,7 +343,7 @@ def _insert_incidents(cur, incidents: list[dict], embeddings: list[list[float]])
     for row, emb in zip(incidents, embeddings, strict=True):
         params = {**row, "embedding": _to_vec(emb)}
         cur.execute(sql, params)
-        incident_ids.append(cur.fetchone()[0])
+        incident_ids.append(cur.fetchone()["incident_id"])
     return incident_ids
 
 
@@ -359,7 +359,7 @@ def _insert_runbooks(cur, embeddings: list[list[float]]) -> list[tuple[int, str]
             "title": title, "category": category, "body": body,
             "embedding": _to_vec(emb),
         })
-        out.append((cur.fetchone()[0], category))
+        out.append((cur.fetchone()["runbook_id"], category))
     return out
 
 

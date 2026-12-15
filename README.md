@@ -426,7 +426,7 @@ and the rate limits described in [How It Works](#how-it-works).
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
 | `GET /health`     | `{"status": "ok", "llm_key": true}`. `llm_key` is `false` if the selected provider's key is missing.      |
 | `GET /healthz`    | Same as `/health`. For local use only: Cloud Run reserves paths ending in `z` and returns its own 404 for them. |
-| `POST /diagnose`  | Body `{"query": "..."}`. Returns `{"answer": ..., "tool_calls": [...], "tool_results": [...]}`.           |
+| `POST /diagnose`  | Body `{"query": "..."}`. Returns `{"model": ..., "answer": ..., "tool_calls": [...], "tool_results": [...]}`; `model` is the LLM that gave the answer.           |
 
 Errors from `/diagnose` come back as JSON with a `detail` message, which the UI shows as is:
 

@@ -5,6 +5,7 @@
 # Modified by palak: Gemini API errors mapped to HTTP 429 / 502; key check per LLM_PROVIDER.
 # Modified by palak: optional shared-secret check on /diagnose (API_SHARED_SECRET, X-API-Key).
 # Modified by palak: GET /health alias, since Cloud Run reserves paths ending in "z".
+# Modified by palak: HTTP 504 when the agent passes its time budget; request logging to stdout.
 """FastAPI surface for the Incident Copilot."""
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ import logging
 import math
 import os
 import secrets
+import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -23,11 +26,19 @@ from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError, Goog
 from pydantic import BaseModel
 
 # Importing copilot.agent.copilot also loads .env, so the key check below sees it.
-from copilot.agent.copilot import PROVIDER_KEY_ENV, llm_provider
+from copilot.agent.copilot import (
+    LLM_MAX_ATTEMPTS,
+    PROVIDER_KEY_ENV,
+    AgentTimeoutError,
+    fallback_model_name,
+    llm_provider,
+    llm_timeout_s,
+)
 from copilot.agent.copilot import diagnose as run_agent
+from copilot.log import configure_logging, request_id
 
-# uvicorn's logger, so the warning shows up formatted alongside uvicorn's own output.
-log = logging.getLogger("uvicorn.error")
+configure_logging()
+log = logging.getLogger("copilot.api")
 
 
 def _llm_key_present() -> bool:
@@ -52,6 +63,10 @@ async def lifespan(app: FastAPI):
                 "Add it to .env (see .env.example) and restart the API.",
                 PROVIDER_KEY_ENV[provider], provider,
             )
+        log.info(
+            "LLM provider=%s fallback_model=%s request_timeout=%.0fs attempts=%d",
+            provider, fallback_model_name() or "none", llm_timeout_s(), LLM_MAX_ATTEMPTS,
+        )
     if not os.environ.get("API_SHARED_SECRET", "").strip():
         log.info("API_SHARED_SECRET is not set: /diagnose accepts requests without X-API-Key.")
     yield
@@ -127,8 +142,32 @@ def _gemini_retry_after(api_err: genai_errors.APIError | None) -> str | None:
 
 @app.post("/diagnose", dependencies=[Depends(require_api_key)])
 def diagnose(req: DiagnoseRequest) -> dict:
+    token = request_id.set(uuid.uuid4().hex[:8])
+    start = time.perf_counter()
+    status = 500  # anything not mapped below reaches the client as a 500
+    log.info("diagnose.start query_chars=%d", len(req.query))
     try:
-        return run_agent(req.query)
+        result = _diagnose(req.query)
+        status = 200
+        return result
+    except HTTPException as exc:
+        status = exc.status_code
+        raise
+    finally:
+        log.info("diagnose.end status=%d duration=%.2fs", status, time.perf_counter() - start)
+        request_id.reset(token)
+
+
+def _diagnose(query: str) -> dict:
+    """Run the agent, turning LLM API failures and the time budget into HTTP errors."""
+    try:
+        return run_agent(query)
+    except AgentTimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail=f"The diagnosis did not finish within {exc.budget_s:.0f}s and was stopped. "
+                   "The LLM API may be slow or rate-limiting; retry in a minute.",
+        ) from exc
     except httpx.HTTPStatusError as exc:
         provider = _llm_provider_for(exc)
         if provider is None:
