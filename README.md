@@ -396,6 +396,10 @@ All configuration is environment-driven. Copy `.env.example` to `.env` in
 | `LLM_PROVIDER`     | `gemini`                                                  | `gemini` or `mistral`. Defaults to `gemini` if unset. Any other value makes `/diagnose` fail with a clear error. |
 | `GEMINI_API_KEY`   | (empty)                                                   | Required when `LLM_PROVIDER=gemini`. Get one at <https://aistudio.google.com/apikey>.                   |
 | `GEMINI_MODEL`     | `gemini-4-hydrogen`                                       | Any Gemini model your key can use.                                                                      |
+| `GEMINI_FALLBACK_MODEL` | (empty)                                              | Optional second Gemini model, asked when `GEMINI_MODEL` fails a call with 503, a deadline or 429. |
+| `GROQ_API_KEY`     | (empty)                                                   | Optional. Groq becomes the last fallback, after both Gemini models (`LLM_PROVIDER=gemini` only). Get one at <https://console.groq.com/keys>. |
+| `GROQ_MODEL`       | `openai/gpt-oss-120b`                                     | Groq model used for the fallback.                                                                       |
+| `GEMINI_COOLDOWN_S` | `300`                                                    | Circuit breaker: seconds a Gemini model is skipped after it fails a call (503, deadline, timeout, 429). |
 | `MISTRAL_API_KEY`  | (empty)                                                   | Required when `LLM_PROVIDER=mistral`. Get one at <https://console.mistral.ai>.                          |
 | `MISTRAL_MODEL`    | `mistral-small-latest`                                    | Any Mistral chat model with tool calling.                                                               |
 | `EMBEDDING_MODEL`  | `sentence-transformers/all-MiniLM-L6-v2`                  | A model name fastembed supports. Must produce 384-dim vectors to match the `vector(384)` columns (the embedder raises an error otherwise). Re-seed after changing it. |
@@ -403,6 +407,21 @@ All configuration is environment-driven. Copy `.env.example` to `.env` in
 
 Only the selected provider's key is needed. The app passes `GEMINI_API_KEY` to the Gemini
 client explicitly, so a `GOOGLE_API_KEY` in your shell is not used for requests.
+
+With Gemini, each LLM call goes down a fallback chain: `GEMINI_MODEL`, then
+`GEMINI_FALLBACK_MODEL` (if set), then `GROQ_MODEL` (if `GROQ_API_KEY` is set). A call moves to
+the next model on `503 UNAVAILABLE`, `DEADLINE_EXCEEDED` or a timeout (after one retry), and
+straight away on `429 RESOURCE_EXHAUSTED`.
+
+A circuit breaker keeps later calls from waiting on a failing model: a Gemini model that
+fails a call that way is skipped, on its own, for the rest of that run and for
+`GEMINI_COOLDOWN_S` (default 300 seconds), and calls go straight to the next model. A 429
+that asks to retry after more than 120 seconds means that model's daily quota is used up: it
+is skipped for 10 minutes instead. A daily-quota 429 from `GEMINI_MODEL` still tries
+`GEMINI_FALLBACK_MODEL` before Groq, since Google counts quotas per model. Each switch is
+logged as `llm.fallback from=... to=... reason=...`, each skip as
+`llm.skip model=... reason=cooldown until=HH:MM:SS`, and `"model"` in the response (shown in
+the UI under the answer) is the model that gave the final answer.
 
 Optional variables that are not in `.env.example`:
 
@@ -415,8 +434,11 @@ Optional variables that are not in `.env.example`:
 | `PYTHON`                      | `python`                 | `setup_db.sh`: interpreter used to run `init_db`             |
 
 Model settings that are fixed in `src/copilot/agent/copilot.py`: temperature 0 for both
-providers, `max_retries` 2 for Gemini (total attempts) and 3 for Mistral (network errors only),
-and the rate limits described in [How It Works](#how-it-works).
+providers, `max_retries` 2 for Gemini (total attempts, so one retry; 429 is not retried, it
+moves to the next model), 3 for Mistral (network errors only) and 2 for Groq (retries after
+the first attempt),
+and the rate limits described in [How It Works](#how-it-works). Groq has its own limiter, about
+0.4 requests per second.
 
 ---
 
@@ -432,7 +454,7 @@ Errors from `/diagnose` come back as JSON with a `detail` message, which the UI 
 
 | Status | When                                                                                                         |
 | ------ | ------------------------------------------------------------------------------------------------------------ |
-| 429    | The LLM provider rate-limited the request (HTTP 429, or `RESOURCE_EXHAUSTED` from Gemini). `Retry-After` is set when the provider gives one. |
+| 429    | The LLM provider rate-limited the request (HTTP 429, or `RESOURCE_EXHAUSTED` from Gemini) and no fallback model answered. The message says whether the daily Gemini quota or a per-minute limit was hit. `Retry-After` is set when the provider gives one. |
 | 502    | Any other error from the LLM API (bad key, unknown model, provider outage) or the API could not be reached. The message names the provider. |
 | 500    | Everything else, including a missing API key or an invalid `LLM_PROVIDER`. Check the API logs.               |
 
@@ -499,11 +521,16 @@ and then the seeder.
 <details>
 <summary><b>Gemini returns 429 (rate limit, RESOURCE_EXHAUSTED)</b></summary>
 
-The UI shows `/diagnose failed (HTTP 429): Gemini API rate limit reached (RESOURCE_EXHAUSTED)`,
-often with `Retry after N s`. Free-tier keys have per-minute and per-day request limits,
-and one diagnosis makes several LLM calls.
+The UI shows one of these, when no fallback model could answer either:
 
-- Wait for the time shown and retry. The Google client already retries once before giving up.
+- `/diagnose failed (HTTP 429): Gemini API per-minute rate limit reached (RESOURCE_EXHAUSTED).`,
+  often with `Retry after N s`.
+- `/diagnose failed (HTTP 429): Daily Gemini quota used up, resets at midnight Pacific time.`
+
+Free-tier keys have per-minute and per-day request limits, and one diagnosis makes several
+LLM calls. Set `GROQ_API_KEY` to let Groq answer when Gemini is rate-limited.
+
+- Wait for the time shown and retry.
 - Avoid pressing **Diagnose** repeatedly; the built-in limiter already spaces calls about 6.7 s apart.
 - If the per-day quota is used up, wait for the reset, switch to `LLM_PROVIDER=mistral`, or use
   a key with higher limits.

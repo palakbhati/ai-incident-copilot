@@ -3,6 +3,7 @@
 # as shown at https://oss.oracle.com/licenses/upl/.
 # Modified by palak: settings from st.secrets or env, X-API-Key header, 30 s health check timeout.
 # Modified by palak: health check on /health (Cloud Run reserves /healthz).
+# Modified by palak: shows the model that gave the answer (main model or a fallback).
 """Streamlit UI — the surface that gets recorded in the demo.
 
 Run alongside the API:
@@ -133,6 +134,9 @@ if go:
 
     # --- Final answer (the main demo asset) ---
     st.subheader("Answer")
+    # The model that gave the final answer: GEMINI_MODEL, or a fallback (Gemini or Groq).
+    if result.get("model"):
+        st.caption(f"Answered by `{result['model']}`")
     st.markdown(result.get("answer") or "_(empty)_")
 
     # --- Tool call trace ---

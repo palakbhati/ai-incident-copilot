@@ -6,6 +6,7 @@
 # Modified by palak: optional shared-secret check on /diagnose (API_SHARED_SECRET, X-API-Key).
 # Modified by palak: GET /health alias, since Cloud Run reserves paths ending in "z".
 # Modified by palak: HTTP 504 when the agent passes its time budget; request logging to stdout.
+# Modified by palak: Groq fallback errors; 429 says daily Gemini quota vs per-minute limit.
 """FastAPI surface for the Incident Copilot."""
 
 from __future__ import annotations
@@ -17,22 +18,32 @@ import secrets
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any
 
+import groq
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException
 from google.genai import errors as genai_errors
-from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError, GoogleRateLimitError
+from langchain_google_genai.chat_models import (
+    ChatGoogleGenerativeAIError,
+    GoogleRateLimitError,
+)
 from pydantic import BaseModel
 
 # Importing copilot.agent.copilot also loads .env, so the key check below sees it.
 from copilot.agent.copilot import (
+    GEMINI_MAX_ATTEMPTS,
     LLM_MAX_ATTEMPTS,
     PROVIDER_KEY_ENV,
+    RESOURCE_EXHAUSTED,
     AgentTimeoutError,
+    LLMUnavailableError,
     fallback_model_name,
+    gemini_cooldown_s,
+    groq_model_name,
+    is_gemini_daily_quota,
     llm_provider,
     llm_timeout_s,
+    retry_delay_s,
 )
 from copilot.agent.copilot import diagnose as run_agent
 from copilot.log import configure_logging, request_id
@@ -64,8 +75,11 @@ async def lifespan(app: FastAPI):
                 PROVIDER_KEY_ENV[provider], provider,
             )
         log.info(
-            "LLM provider=%s fallback_model=%s request_timeout=%.0fs attempts=%d",
-            provider, fallback_model_name() or "none", llm_timeout_s(), LLM_MAX_ATTEMPTS,
+            "LLM provider=%s fallback_model=%s groq_model=%s request_timeout=%.0fs "
+            "attempts=%d gemini_cooldown=%.0fs",
+            provider, fallback_model_name() or "none", groq_model_name() or "none",
+            llm_timeout_s(), GEMINI_MAX_ATTEMPTS if provider == "gemini" else LLM_MAX_ATTEMPTS,
+            gemini_cooldown_s(),
         )
     if not os.environ.get("API_SHARED_SECRET", "").strip():
         log.info("API_SHARED_SECRET is not set: /diagnose accepts requests without X-API-Key.")
@@ -97,7 +111,11 @@ def healthz() -> dict:
 
 
 # LLM API hosts -> provider name used in error messages.
-_LLM_HOSTS = {"mistral.ai": "Mistral", "generativelanguage.googleapis.com": "Gemini"}
+_LLM_HOSTS = {
+    "mistral.ai": "Mistral",
+    "generativelanguage.googleapis.com": "Gemini",
+    "groq.com": "Groq",
+}
 
 
 def _llm_provider_for(exc: httpx.HTTPError) -> str | None:
@@ -125,18 +143,95 @@ def _genai_api_error(exc: BaseException) -> genai_errors.APIError | None:
     return None
 
 
-def _gemini_retry_after(api_err: genai_errors.APIError | None) -> str | None:
-    """Seconds from the google.rpc.RetryInfo detail ("retryDelay": "33s"), if any."""
-    body: Any = api_err.details if api_err else None
-    if not isinstance(body, dict):
-        return None
-    err = body.get("error", body)
-    for d in err.get("details") or []:
-        if isinstance(d, dict) and str(d.get("@type", "")).endswith("RetryInfo"):
-            try:
-                return str(math.ceil(float(str(d.get("retryDelay", "")).rstrip("s"))))
-            except ValueError:
-                return None
+def _retry_after_header(delays: list[float | None]) -> dict[str, str] | None:
+    """Retry-After from the shortest delay a provider gave, if any."""
+    known = [d for d in delays if d is not None]
+    return {"Retry-After": str(math.ceil(min(known)))} if known else None
+
+
+DAILY_QUOTA_DETAIL = "Daily Gemini quota used up, resets at midnight Pacific time."
+PER_MINUTE_DETAIL = (
+    "Gemini API per-minute rate limit reached (RESOURCE_EXHAUSTED). Wait a minute and retry."
+)
+
+
+def _rate_limit_error(exc: LLMUnavailableError) -> HTTPException:
+    """HTTP 429 for a call every model failed, at least one with a rate limit."""
+    gemini = [f for f in exc.failures if f.provider == "gemini"]
+    per_minute = [f for f in gemini if f.reason == RESOURCE_EXHAUSTED and not f.daily_quota]
+    parts = []
+    # Each Gemini model has its own quota: one can be out for the day, the other
+    # rate-limited per minute.
+    if exc.gemini_daily_quota:
+        parts.append(DAILY_QUOTA_DETAIL)
+    if per_minute:
+        parts.append(PER_MINUTE_DETAIL)
+    if not parts:
+        parts.extend(f"Gemini model {f.model} failed ({f.reason})." for f in gemini)
+    for f in exc.failures:
+        if f.provider == "groq":
+            what = "per-minute rate limit reached" if f.reason == RESOURCE_EXHAUSTED else f.reason
+            parts.append(f"Groq fallback {f.model} also failed: {what}.")
+    rate_limited = [f for f in exc.failures if f.reason == RESOURCE_EXHAUSTED and not f.daily_quota]
+    return HTTPException(
+        status_code=429,
+        detail=" ".join(parts),
+        headers=_retry_after_header([retry_delay_s(f.error) for f in rate_limited]),
+    )
+
+
+def _llm_http_error(exc: BaseException) -> HTTPException | None:
+    """The HTTP error for an LLM API failure, or None if exc is not one."""
+    if isinstance(exc, LLMUnavailableError):
+        return _rate_limit_error(exc) if exc.rate_limited else _llm_http_error(exc.last)
+    if isinstance(exc, httpx.HTTPStatusError):
+        provider = _llm_provider_for(exc)
+        if provider is None:
+            return None
+        if exc.response.status_code == 429:
+            retry_after = exc.response.headers.get("Retry-After")
+            return HTTPException(
+                status_code=429,
+                detail=f"{provider} API rate limit reached. Wait a few seconds and retry.",
+                headers={"Retry-After": retry_after} if retry_after else None,
+            )
+        return HTTPException(
+            status_code=502,
+            detail=f"{provider} API returned HTTP {exc.response.status_code}.",
+        )
+    if isinstance(exc, httpx.RequestError):
+        provider = _llm_provider_for(exc)
+        if provider is None:
+            return None
+        return HTTPException(
+            status_code=502,
+            detail=f"Could not reach the {provider} API ({type(exc).__name__}).",
+        )
+    if isinstance(exc, groq.APIStatusError):
+        if exc.status_code == 429:
+            return HTTPException(
+                status_code=429,
+                detail="Groq API rate limit reached. Wait a few seconds and retry.",
+                headers=_retry_after_header([retry_delay_s(exc)]),
+            )
+        return HTTPException(status_code=502, detail=f"Groq API returned HTTP {exc.status_code}.")
+    if isinstance(exc, groq.APIConnectionError):  # timeouts included
+        return HTTPException(
+            status_code=502, detail=f"Could not reach the Groq API ({type(exc).__name__}).",
+        )
+    if isinstance(exc, (ChatGoogleGenerativeAIError, genai_errors.APIError)):
+        api_err = _genai_api_error(exc)
+        code = api_err.code if api_err else None
+        status = api_err.status if api_err else None
+        if isinstance(exc, GoogleRateLimitError) or code == 429 or "RESOURCE_EXHAUSTED" in str(exc):
+            daily = is_gemini_daily_quota(exc)
+            return HTTPException(
+                status_code=429,
+                detail=DAILY_QUOTA_DETAIL if daily else PER_MINUTE_DETAIL,
+                headers=None if daily else _retry_after_header([retry_delay_s(exc)]),
+            )
+        what = f"{status or 'error'} (HTTP {code})" if code else type(exc).__name__
+        return HTTPException(status_code=502, detail=f"Gemini API returned {what}.")
     return None
 
 
@@ -168,43 +263,8 @@ def _diagnose(query: str) -> dict:
             detail=f"The diagnosis did not finish within {exc.budget_s:.0f}s and was stopped. "
                    "The LLM API may be slow or rate-limiting; retry in a minute.",
         ) from exc
-    except httpx.HTTPStatusError as exc:
-        provider = _llm_provider_for(exc)
-        if provider is None:
+    except Exception as exc:
+        http_error = _llm_http_error(exc)
+        if http_error is None:
             raise
-        if exc.response.status_code == 429:
-            retry_after = exc.response.headers.get("Retry-After")
-            raise HTTPException(
-                status_code=429,
-                detail=f"{provider} API rate limit reached. Wait a few seconds and retry.",
-                headers={"Retry-After": retry_after} if retry_after else None,
-            ) from exc
-        raise HTTPException(
-            status_code=502,
-            detail=f"{provider} API returned HTTP {exc.response.status_code}.",
-        ) from exc
-    except httpx.RequestError as exc:
-        provider = _llm_provider_for(exc)
-        if provider is None:
-            raise
-        raise HTTPException(
-            status_code=502,
-            detail=f"Could not reach the {provider} API ({type(exc).__name__}).",
-        ) from exc
-    except (ChatGoogleGenerativeAIError, genai_errors.APIError) as exc:
-        api_err = _genai_api_error(exc)
-        code = api_err.code if api_err else None
-        status = api_err.status if api_err else None
-        if isinstance(exc, GoogleRateLimitError) or code == 429 or "RESOURCE_EXHAUSTED" in str(exc):
-            retry_after = _gemini_retry_after(api_err)
-            raise HTTPException(
-                status_code=429,
-                detail="Gemini API rate limit reached (RESOURCE_EXHAUSTED). "
-                       "Wait and retry; the free tier has per-minute limits.",
-                headers={"Retry-After": retry_after} if retry_after else None,
-            ) from exc
-        what = f"{status or 'error'} (HTTP {code})" if code else type(exc).__name__
-        raise HTTPException(
-            status_code=502,
-            detail=f"Gemini API returned {what}.",
-        ) from exc
+        raise http_error from exc

@@ -32,12 +32,12 @@ def copilot_logs(caplog, monkeypatch):
     return caplog
 
 
-def test_models_default_to_20s_timeout_and_3_attempts(monkeypatch):
+def test_models_default_to_20s_timeout_and_their_attempts(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "k")
     monkeypatch.setenv("MISTRAL_API_KEY", "k")
     monkeypatch.delenv("LLM_TIMEOUT_S", raising=False)
     gemini, mistral = copilot._gemini_model(), copilot._mistral_model()
-    assert (gemini.timeout, gemini.max_retries) == (20, 3)
+    assert (gemini.timeout, gemini.max_retries) == (20, 2)  # 2 attempts: one retry
     assert (mistral.timeout, mistral.max_retries) == (20, 3)
 
 

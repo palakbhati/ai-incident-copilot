@@ -26,6 +26,7 @@ Every command below runs from `apps/ai-incident-copilot/` unless it says otherwi
 - A GitHub repository with this project pushed to it (Streamlit Community Cloud deploys from
   GitHub)
 - A Gemini API key: <https://aistudio.google.com/apikey>
+- Optional: a Groq API key, for the fallback after Gemini: <https://console.groq.com/keys>
 - The project's Python virtualenv on your laptop, with `requirements.txt` installed (see
   README, Quick Start, step 2)
 
@@ -114,7 +115,7 @@ export RUN_SA="copilot-api@${PROJECT_ID}.iam.gserviceaccount.com"
 ## 4. Secret Manager: store the secrets
 
 Three secrets: the Neon connection string, the Gemini key, and the shared secret for
-`X-API-Key`. `printf '%s'` writes each value without a trailing newline. Prefix each command
+`X-API-Key`, plus the Groq key if you use the Groq fallback. `printf '%s'` writes each value without a trailing newline. Prefix each command
 with a space, or clear your shell history afterwards, so the values do not stay in it.
 
 ```bash
@@ -130,9 +131,14 @@ printf '%s' 'YOUR_GEMINI_API_KEY' \
 export API_SHARED_SECRET="$(openssl rand -hex 32)"
 printf '%s' "$API_SHARED_SECRET" \
     | gcloud secrets create copilot-api-shared-secret --data-file=-
+
+# Optional: Groq API key, for the fallback after Gemini
+printf '%s' 'YOUR_GROQ_API_KEY' \
+    | gcloud secrets create copilot-groq-api-key --data-file=-
 ```
 
-Let the API's service account read them:
+Let the API's service account read them (add `copilot-groq-api-key` to the list if you
+created it):
 
 ```bash
 for s in copilot-database-url copilot-gemini-api-key copilot-api-shared-secret; do
@@ -196,6 +202,17 @@ Notes:
 
   Use a different model from `GEMINI_MODEL`, one your API key can call. To remove it:
   `--remove-env-vars GEMINI_FALLBACK_MODEL`.
+- Optional: Groq as the last fallback, after both Gemini models (see [Timeouts](#timeouts)).
+  With the `copilot-groq-api-key` secret from step 4:
+
+  ```bash
+  gcloud run services update copilot-api --region "$REGION" \
+      --update-secrets GROQ_API_KEY=copilot-groq-api-key:latest \
+      --update-env-vars GROQ_MODEL=openai/gpt-oss-120b
+  ```
+
+  `GROQ_MODEL` is optional (default `openai/gpt-oss-120b`). To remove Groq:
+  `--remove-secrets GROQ_API_KEY --remove-env-vars GROQ_MODEL`.
 - If the build fails with a permissions error on the Cloud Build or compute service account,
   grant it the builder role and deploy again:
 
@@ -252,8 +269,14 @@ INFO copilot.api [req=9e11b391] diagnose.end status=200 duration=9.81s
   gave the final answer, also returned as `"model"` in the response.
 - `llm.end duration` includes the wait in the client-side rate limiter (about 7 seconds
   between Gemini calls), and any retry inside the client.
-- `llm.fallback from=... to=... reason=UNAVAILABLE|DEADLINE_EXCEEDED` (WARNING) means the
-  main model failed that call and the fallback model was asked instead.
+- `llm.fallback from=... to=... reason=...` (WARNING) means a model failed that call and the
+  next model in the chain was asked instead. `reason` is `UNAVAILABLE`, `DEADLINE_EXCEEDED`,
+  `RESOURCE_EXHAUSTED` (429), `GEMINI_DAILY_QUOTA` when a Gemini model's daily quota is used
+  up or it is skipped because of that, or `COOLDOWN` when it is skipped by the circuit breaker.
+- `llm.cooldown model=... reason=... seconds=... until=HH:MM:SS` (WARNING) means the circuit
+  breaker opened for that Gemini model; `llm.skip model=... reason=cooldown|daily_quota
+  until=HH:MM:SS` (INFO) is logged each time a call passes over it. `until=end_of_run` means
+  the cooldown is over but the model stays skipped for the rest of that run.
 - `diagnose.end status` is the HTTP status returned: 200, 429 (LLM rate limit), 502 (LLM API
   error or timeout), 504 (time budget spent) or 500 (anything else, with a traceback).
 - `LOG_LEVEL=WARNING` keeps only errors, timeouts and failed calls.
@@ -263,7 +286,7 @@ INFO copilot.api [req=9e11b391] diagnose.end status=200 duration=9.81s
 | Limit                      | Value | What happens when it is reached                          |
 | -------------------------- | ----- | -------------------------------------------------------- |
 | Database connect           | 10 s  | The query fails; `/diagnose` returns HTTP 500             |
-| One LLM HTTP request       | 20 s  | Retried: 3 attempts in all, then the fallback model (if set), then HTTP 502 |
+| One LLM HTTP request       | 20 s  | Gemini: 2 attempts in all, then the next model in the fallback chain; HTTP 502 when every model fails |
 | Whole agent run            | 240 s | HTTP 504; the run stops at its next LLM or tool call      |
 | Cloud Run request          | 300 s | Cloud Run drops the connection (the app answers first)    |
 
@@ -272,13 +295,40 @@ INFO copilot.api [req=9e11b391] diagnose.end status=200 duration=9.81s
 An overloaded Gemini model often holds a request until its deadline, then answers the retry
 within a few seconds. Gemini sends the 20-second limit to Google as the request deadline, so
 such a request fails with `504 DEADLINE_EXCEEDED` after about 20 seconds and the client tries
-again, up to 3 attempts. An `llm.end duration=22s` line means the second attempt answered.
+once more. An `llm.end duration=22s` line means the second attempt answered. A stuck Gemini
+model costs at most about 2 x `LLM_TIMEOUT_S` (about 40 seconds) before the call moves on.
 
-If all 3 attempts fail with `503 UNAVAILABLE` or `DEADLINE_EXCEEDED` (about 65 seconds) and
-`GEMINI_FALLBACK_MODEL` is set, that one call is sent to the fallback model, with the same
-timeout and attempts. The next call goes to the main model again. Rate limits (429) and
-other errors do not fall back. A call that falls back and fails again takes about 130
-seconds; two of those in one run reach the 240-second budget.
+Each LLM call goes down a fallback chain: `GEMINI_MODEL`, then `GEMINI_FALLBACK_MODEL` (if
+set), then Groq's `GROQ_MODEL` (if `GROQ_API_KEY` is set). A call moves to the next model when
+both attempts fail with `503 UNAVAILABLE` or `DEADLINE_EXCEEDED` (about 40 seconds), or
+straight away on `429 RESOURCE_EXHAUSTED`: a 429 is not retried on the same model. Each model
+has the same 20-second timeout; Groq makes up to 3 attempts (`max_retries` 2) and has its own
+rate limiter (about 24 requests per minute). Other errors (400, 500, ...) do not fall back.
+
+Circuit breaker: a Gemini model that fails a call that way is skipped, on its own, for the
+rest of that run and for `GEMINI_COOLDOWN_S` (default 300 seconds, in memory, per instance).
+Later calls go straight to the next model instead of waiting on it again, so a run with
+several LLM calls pays for a stuck model once. With every model in the chain cooling down and
+no Groq key, the cooling-down models are tried anyway (`llm.skip_ignored`). To change the
+cooldown:
+
+```bash
+gcloud run services update copilot-api --region "$REGION" \
+    --update-env-vars GEMINI_COOLDOWN_S=300
+```
+
+A Gemini 429 that asks to retry after more than 120 seconds means that model's daily quota
+is used up (it resets at midnight Pacific time). Google counts quotas per model, so only that
+model is skipped, for the rest of that run and for the next 10 minutes (longer than the
+cooldown, which never shortens it); the call moves on to the next model as usual. A daily-quota 429 from
+`GEMINI_MODEL` still tries `GEMINI_FALLBACK_MODEL` before Groq. If both Gemini models are
+skipped, calls go straight to Groq; with no Groq key, `/diagnose` answers 429 without calling
+Gemini. If every model fails and one of them was a 429, `/diagnose` answers 429 and says
+whether a daily Gemini quota or a per-minute limit was hit (or both). The `"model"` field of a
+successful answer names the model that gave it, and the UI shows it under the answer.
+
+A call that times out on every model can still take about 1.5 minutes (2 x 20s per Gemini
+model, then Groq), but thanks to the circuit breaker only the first such call in a run does.
 
 ### If Cloud Run logs "memory limit exceeded"
 
@@ -336,7 +386,7 @@ docker build -t ai-incident-copilot-api:local .
 docker run --rm --network host \
     -e PORT=8080 \
     -e DATABASE_URL=postgresql://copilot:copilot@localhost:5433/copilot \
-    -e LLM_PROVIDER=gemini -e GEMINI_API_KEY \
+    -e LLM_PROVIDER=gemini -e GEMINI_API_KEY -e GROQ_API_KEY \
     ai-incident-copilot-api:local
 curl -sS http://localhost:8080/health
 ```
